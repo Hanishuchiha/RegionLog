@@ -1,0 +1,37 @@
+# RegionLog Configuration
+# Lightweight, MIT-licensed, zero-config SQLite-WAL block logger for Paper and Folia.
+
+storage:
+  type: sqlite
+  file: regionlog.db
+  busy-timeout-ms: 5000
+  batch-size: 256
+  flush-interval-ms: 250
+  queue-capacity: 16384
+  read-threads: 2
+  shutdown-drain-timeout-ms: 5000
+  retention-days: 30
+  purge-batch-size: 5000
+
+limits:
+  max-lookup-radius: 100
+  max-rollback-radius: 100
+  default-lookup-limit: 8
+  max-query-rows: 50000
+  blocks-per-tick: 250
+  chunks-per-dispatch: 8
+
+tracking:
+  block: true
+  fire: true
+  explode: true
+  piston: true
+  fluid: true
+  container: true
+  hopper: true
+  enderman: true
+  # Minimum milliseconds between repeated identical hopper-move logs on the same container coordinate.
+  hopper-throttle-ms: 500
+
+messages:
+  prefix: "<gray>[<aqua>RegionLog</aqua>]</gray> "

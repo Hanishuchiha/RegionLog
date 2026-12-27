@@ -1,0 +1,48 @@
+name: RegionLog
+version: '${version}'
+main: dev.regionlog.RegionLogPlugin
+api-version: '26.3'
+folia-supported: true
+author: RegionLog Contributors
+description: Lightweight, MIT-licensed, zero-config SQLite-WAL block logging and rollback plugin for Paper and Folia.
+website: https://github.com/regionlog/regionlog
+
+commands:
+  regionlog:
+    description: Main command for RegionLog block logging and rollback.
+    aliases: [rl]
+    usage: /<command> <inspect|lookup|rollback|restore|purge|status|reload> [args...]
+
+permissions:
+  regionlog.inspect:
+    description: Toggle read-only block inspection mode.
+    default: op
+  regionlog.lookup:
+    description: Query logged block and container history.
+    default: op
+  regionlog.rollback:
+    description: Roll back logged changes in a radius.
+    default: op
+  regionlog.restore:
+    description: Restore previously rolled-back changes.
+    default: op
+  regionlog.purge:
+    description: Purge old log entries from storage.
+    default: op
+  regionlog.status:
+    description: View RegionLog storage and queue health metrics.
+    default: op
+  regionlog.reload:
+    description: Reload RegionLog configuration safely.
+    default: op
+  regionlog.admin:
+    description: Grants all RegionLog permissions.
+    default: op
+    children:
+      regionlog.inspect: true
+      regionlog.lookup: true
+      regionlog.rollback: true
+      regionlog.restore: true
+      regionlog.purge: true
+      regionlog.status: true
+      regionlog.reload: true

@@ -1,0 +1,25 @@
+# Gradle & build outputs
+.gradle/
+build/
+out/
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+.settings/
+.project
+.classpath
+
+# Local runtime / test databases & logs
+*.db
+*.db-wal
+*.db-shm
+*.log
+logs/
+run/
+plugins/
+
+# OS files
+.DS_Store
+Thumbs.db
