@@ -23,3 +23,7 @@ plugins/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Python cache (asset scripts)
+__pycache__/
+*.py[cod]

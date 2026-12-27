@@ -5,7 +5,7 @@ api-version: '26.3'
 folia-supported: true
 author: RegionLog Contributors
 description: Lightweight, MIT-licensed, zero-config SQLite-WAL block logging and rollback plugin for Paper and Folia.
-website: https://github.com/regionlog/regionlog
+website: https://github.com/Hanishuchiha/RegionLog
 
 commands:
   regionlog:
