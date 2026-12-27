@@ -33,7 +33,7 @@ import java.util.function.Supplier;
  */
 public final class RegionLogCommand implements CommandExecutor, TabCompleter {
     private static final List<String> SUBCOMMANDS = List.of(
-            "inspect", "lookup", "rollback", "restore", "purge", "status", "reload"
+            "inspect", "lookup", "near", "rollback", "restore", "undo", "tp", "purge", "status", "reload"
     );
     private static final List<String> FILTER_PREFIXES = List.of("t:", "r:", "w:", "u:", "a:", "b:");
     private static final List<String> ACTION_SUGGESTIONS = List.of(
@@ -73,6 +73,34 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
         return (int) Math.min(capped, Integer.MAX_VALUE);
     }
 
+    /**
+     * Expands {@code /rl near [radius] [time]} into canonical lookup arguments.
+     * Defaults to radius {@code 5} and time {@code 24h}. Radius is clamped to {@code maxRadius}.
+     */
+    public static String[] buildNearArgs(String[] nearArgs, int maxRadius) {
+        int radius = 5;
+        String time = "24h";
+        if (nearArgs.length >= 2) {
+            String rawR = nearArgs[1].startsWith("r:") ? nearArgs[1].substring(2) : nearArgs[1];
+            int parsedR;
+            try {
+                parsedR = Integer.parseInt(rawR);
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Invalid radius for near: '" + rawR + "'.");
+            }
+            if (parsedR < 0) {
+                throw new IllegalArgumentException("Radius cannot be negative: '" + rawR + "'.");
+            }
+            radius = Math.min(parsedR, Math.max(1, maxRadius));
+        }
+        if (nearArgs.length >= 3) {
+            String rawT = nearArgs[2].startsWith("t:") ? nearArgs[2].substring(2) : nearArgs[2];
+            TimeParser.parse(rawT); // validate strictly
+            time = rawT;
+        }
+        return new String[]{"lookup", "r:" + radius, "t:" + time};
+    }
+
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         PluginConfig cfg = configSupplier.get();
@@ -87,8 +115,11 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
         switch (sub) {
             case "inspect", "i" -> handleInspect(sender, prefix);
             case "lookup", "l" -> handleLookup(sender, args, cfg);
+            case "near" -> handleNear(sender, args, cfg);
             case "rollback", "rb" -> handleRollbackOrRestore(sender, args, cfg, false);
             case "restore", "rs" -> handleRollbackOrRestore(sender, args, cfg, true);
+            case "undo" -> handleUndo(sender, prefix);
+            case "tp" -> handleTeleport(sender, args, prefix);
             case "purge" -> handlePurge(sender, args, cfg);
             case "status" -> handleStatus(sender, cfg);
             case "reload" -> handleReload(sender, prefix);
@@ -125,6 +156,77 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
         }
     }
 
+    private void handleNear(CommandSender sender, String[] args, PluginConfig cfg) {
+        String prefix = cfg.prefix();
+        if (!hasPerm(sender, "regionlog.lookup", prefix)) {
+            return;
+        }
+        if (!(sender instanceof Player)) {
+            MessageFormatter.sendMini(sender, prefix + "<red>Only players can use /rl near. Use /rl lookup w:<world> from console.</red>");
+            return;
+        }
+        String[] expanded;
+        try {
+            expanded = buildNearArgs(args, cfg.maxLookupRadius());
+        } catch (IllegalArgumentException e) {
+            MessageFormatter.sendMini(sender, prefix + "<red>" + MessageFormatter.escape(e.getMessage()) + "</red>");
+            return;
+        }
+        handleLookup(sender, expanded, cfg);
+    }
+
+    private void handleUndo(CommandSender sender, String prefix) {
+        if (!hasPerm(sender, "regionlog.undo", prefix)) {
+            return;
+        }
+        rollbackService.undo(sender);
+    }
+
+    private void handleTeleport(CommandSender sender, String[] args, String prefix) {
+        if (!hasPerm(sender, "regionlog.tp", prefix)) {
+            return;
+        }
+        if (!(sender instanceof Player player)) {
+            MessageFormatter.sendMini(sender, prefix + "<red>Only players can teleport.</red>");
+            return;
+        }
+        if (args.length < 5) {
+            MessageFormatter.sendMini(player, prefix + "<gray>Usage: /rl tp <world> <x> <y> <z></gray>");
+            return;
+        }
+        String worldName = args[1];
+        World world = Bukkit.getWorld(worldName);
+        if (world == null) {
+            MessageFormatter.sendMini(player, prefix + "<red>World not loaded: <white>" + MessageFormatter.escape(worldName) + "</white>.</red>");
+            return;
+        }
+        double x, y, z;
+        try {
+            x = Double.parseDouble(args[2]);
+            y = Double.parseDouble(args[3]);
+            z = Double.parseDouble(args[4]);
+        } catch (NumberFormatException e) {
+            MessageFormatter.sendMini(player, prefix + "<red>Coordinates must be valid numbers.</red>");
+            return;
+        }
+        if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+            MessageFormatter.sendMini(player, prefix + "<red>Coordinates must be finite numbers.</red>");
+            return;
+        }
+        Location target = new Location(world, x + 0.5, y, z + 0.5);
+        // Folia-safe async teleportation (never call sync teleport()).
+        player.teleportAsync(target).thenAccept(success -> sendFeedback(player, () -> {
+            if (Boolean.TRUE.equals(success)) {
+                MessageFormatter.sendMini(player, prefix + "<green>Teleported to <white>"
+                        + MessageFormatter.escape(world.getName()) + " "
+                        + (int) Math.floor(x) + " " + (int) Math.floor(y) + " " + (int) Math.floor(z)
+                        + "</white>.</green>");
+            } else {
+                MessageFormatter.sendMini(player, prefix + "<red>Teleport failed.</red>");
+            }
+        }));
+    }
+
     private void handleLookup(CommandSender sender, String[] args, PluginConfig cfg) {
         String prefix = cfg.prefix();
         if (!hasPerm(sender, "regionlog.lookup", prefix)) {
@@ -158,13 +260,15 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
             MessageFormatter.sendMini(sender, prefix + "<yellow>" + MessageFormatter.escape(warning) + "</yellow>");
         }
 
+        String filterTokens = collectFilterTokens(args, 1);
         int pageSize = cfg.defaultLookupLimit();
         int page = parsed.page();
         int fetchLimit = safeFetchLimit(page, pageSize, cfg.maxQueryRows());
+        int queryLimit = Math.min(cfg.maxQueryRows(), fetchLimit < Integer.MAX_VALUE ? fetchLimit + 1 : fetchLimit);
         long startOffsetLong = (long) (page - 1) * (long) pageSize;
 
         scheduler.runAsync(() -> {
-            List<LogEvent> results = repository.queryCombined(parsed.filter().withOrder(false, fetchLimit));
+            List<LogEvent> results = repository.queryCombined(parsed.filter().withOrder(false, queryLimit));
             sendFeedback(sender, () -> {
                 if (results.isEmpty() || startOffsetLong >= results.size()) {
                     MessageFormatter.sendMini(sender, prefix + "<gray>No matching log entries on page " + page + ".</gray>");
@@ -172,13 +276,34 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
                 }
                 int from = (int) startOffsetLong;
                 int to = Math.min(from + pageSize, results.size());
+                boolean hasPrev = page > 1;
+                boolean hasNext = results.size() > to;
+
                 MessageFormatter.sendMini(sender, prefix + "<aqua>Lookup results (page " + page + ", showing "
                         + (from + 1) + "-" + to + "):</aqua>");
                 for (int i = from; i < to; i++) {
                     MessageFormatter.sendMini(sender, MessageFormatter.formatEvent(results.get(i)));
                 }
+                if (hasPrev || hasNext) {
+                    MessageFormatter.sendMini(sender, MessageFormatter.formatPaginationFooter(page, hasPrev, hasNext, filterTokens));
+                }
             });
         });
+    }
+
+    private static String collectFilterTokens(String[] args, int startIndex) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = startIndex; i < args.length; i++) {
+            String raw = args[i].trim();
+            if (raw.isEmpty() || raw.indexOf(':') < 0) {
+                continue; // skip page numbers
+            }
+            if (!sb.isEmpty()) {
+                sb.append(' ');
+            }
+            sb.append(raw);
+        }
+        return sb.toString();
     }
 
     private void handleRollbackOrRestore(CommandSender sender, String[] args, PluginConfig cfg, boolean restore) {
@@ -217,7 +342,6 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
             return;
         }
 
-        // Require either a bounded radius or explicit 'confirm' before world-wide/server-wide operations.
         if (parsed.filter().radius() == null && !parsed.confirmed()) {
             String scope = parsed.filter().worldName() != null
                     ? "world <white>" + MessageFormatter.escape(parsed.filter().worldName()) + "</white>"
@@ -307,7 +431,7 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
     }
 
     private void sendUsage(CommandSender sender, String prefix) {
-        MessageFormatter.sendMini(sender, prefix + "<gray>Usage: /rl <inspect|lookup|rollback|restore|purge|status|reload> [args...]</gray>");
+        MessageFormatter.sendMini(sender, prefix + "<gray>Usage: /rl <inspect|lookup|near|rollback|restore|undo|tp|purge|status|reload> [args...]</gray>");
     }
 
     private void sendFeedback(CommandSender sender, Runnable task) {
@@ -324,26 +448,46 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
             String partial = args[0].toLowerCase(Locale.ROOT);
             return SUBCOMMANDS.stream()
                     .filter(s -> s.startsWith(partial))
-                    .filter(s -> hasSilentPerm(sender, "regionlog." + s))
+                    .filter(s -> hasSilentPerm(sender, permForSub(s)))
                     .toList();
         }
         String sub = args[0].toLowerCase(Locale.ROOT);
-        String canonicalPerm = switch (sub) {
-            case "inspect", "i" -> "regionlog.inspect";
-            case "lookup", "l" -> "regionlog.lookup";
-            case "rollback", "rb" -> "regionlog.rollback";
-            case "restore", "rs" -> "regionlog.restore";
-            case "purge" -> "regionlog.purge";
-            case "status" -> "regionlog.status";
-            case "reload" -> "regionlog.reload";
-            default -> null;
-        };
+        String canonicalPerm = permForSub(sub);
         if (canonicalPerm == null || !hasSilentPerm(sender, canonicalPerm)) {
             return List.of();
         }
 
         String last = args[args.length - 1];
         String lowerLast = last.toLowerCase(Locale.ROOT);
+
+        if (sub.equals("near")) {
+            if (args.length == 2) {
+                return List.of("5", "10", "25", "50").stream().filter(s -> s.startsWith(lowerLast)).toList();
+            }
+            if (args.length == 3) {
+                return List.of("1h", "6h", "24h", "7d").stream().filter(s -> s.startsWith(lowerLast)).toList();
+            }
+            return List.of();
+        }
+
+        if (sub.equals("tp")) {
+            if (args.length == 2) {
+                return Bukkit.getWorlds().stream()
+                        .map(World::getName)
+                        .filter(name -> name.toLowerCase(Locale.ROOT).startsWith(lowerLast))
+                        .toList();
+            }
+            if (sender instanceof Player p) {
+                Location loc = p.getLocation();
+                return switch (args.length) {
+                    case 3 -> List.of(String.valueOf(loc.getBlockX()));
+                    case 4 -> List.of(String.valueOf(loc.getBlockY()));
+                    case 5 -> List.of(String.valueOf(loc.getBlockZ()));
+                    default -> List.of();
+                };
+            }
+            return List.of();
+        }
 
         if (sub.equals("purge")) {
             if (args.length == 2) {
@@ -415,5 +559,20 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
         }
 
         return List.of();
+    }
+
+    private static String permForSub(String sub) {
+        return switch (sub) {
+            case "inspect", "i" -> "regionlog.inspect";
+            case "lookup", "l", "near" -> "regionlog.lookup";
+            case "rollback", "rb" -> "regionlog.rollback";
+            case "restore", "rs" -> "regionlog.restore";
+            case "undo" -> "regionlog.undo";
+            case "tp" -> "regionlog.tp";
+            case "purge" -> "regionlog.purge";
+            case "status" -> "regionlog.status";
+            case "reload" -> "regionlog.reload";
+            default -> null;
+        };
     }
 }

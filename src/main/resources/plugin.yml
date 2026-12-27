@@ -11,7 +11,7 @@ commands:
   regionlog:
     description: Main command for RegionLog block logging and rollback.
     aliases: [rl]
-    usage: /<command> <inspect|lookup|rollback|restore|purge|status|reload> [args...]
+    usage: /<command> <inspect|lookup|near|rollback|restore|undo|tp|purge|status|reload> [args...]
 
 permissions:
   regionlog.inspect:
@@ -25,6 +25,12 @@ permissions:
     default: op
   regionlog.restore:
     description: Restore previously rolled-back changes.
+    default: op
+  regionlog.undo:
+    description: Undo your most recent rollback or restore job.
+    default: op
+  regionlog.tp:
+    description: Teleport to logged coordinates asynchronously.
     default: op
   regionlog.purge:
     description: Purge old log entries from storage.
@@ -43,6 +49,8 @@ permissions:
       regionlog.lookup: true
       regionlog.rollback: true
       regionlog.restore: true
+      regionlog.undo: true
+      regionlog.tp: true
       regionlog.purge: true
       regionlog.status: true
       regionlog.reload: true

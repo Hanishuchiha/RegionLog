@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "dev.regionlog"
-version = "0.1.0-MVP"
+version = "0.1.1"
 
 java {
     toolchain {
@@ -65,6 +65,7 @@ tasks.jar {
 }
 
 // Package a self-contained plugin JAR with sqlite-jdbc embedded (unrelocated to preserve JNI).
+// Rare native binaries are excluded (~62% smaller) while keeping Linux/Linux-Musl/Windows/Mac 64-bit targets.
 val pluginJar by tasks.registering(Jar::class) {
     group = "build"
     description = "Builds the self-contained RegionLog plugin JAR with SQLite JDBC embedded."
@@ -79,6 +80,19 @@ val pluginJar by tasks.registering(Jar::class) {
     }) {
         exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA", "META-INF/MANIFEST.MF")
         exclude("module-info.class", "META-INF/versions/*/module-info.class")
+        exclude(
+            "org/sqlite/native/FreeBSD/**",
+            "org/sqlite/native/Linux/arm/**",
+            "org/sqlite/native/Linux/armv6/**",
+            "org/sqlite/native/Linux/armv7/**",
+            "org/sqlite/native/Linux/ppc64/**",
+            "org/sqlite/native/Linux/riscv64/**",
+            "org/sqlite/native/Linux/x86/**",
+            "org/sqlite/native/Linux-Musl/x86/**",
+            "org/sqlite/native/Windows/aarch64/**",
+            "org/sqlite/native/Windows/armv7/**",
+            "org/sqlite/native/Windows/x86/**"
+        )
     }
 }
 

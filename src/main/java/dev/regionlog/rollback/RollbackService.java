@@ -41,6 +41,7 @@ public final class RollbackService {
     private final TaskScheduler scheduler;
     private final Supplier<PluginConfig> configSupplier;
     private final WorldLockManager lockManager = new WorldLockManager();
+    private final UndoHistory undoHistory = new UndoHistory();
 
     public RollbackService(
             LogRepository repository,
@@ -54,6 +55,27 @@ public final class RollbackService {
 
     public int activeJobs() {
         return lockManager.activeCount();
+    }
+
+    public static String senderKey(CommandSender sender) {
+        if (sender instanceof Player player) {
+            return player.getUniqueId().toString();
+        }
+        return "#console";
+    }
+
+    public UndoHistory.LastJob getLastJob(CommandSender sender) {
+        return undoHistory.get(senderKey(sender));
+    }
+
+    public void undo(CommandSender sender) {
+        PluginConfig cfg = configSupplier.get();
+        UndoHistory.LastJob last = undoHistory.get(senderKey(sender));
+        if (last == null) {
+            sendFeedback(sender, cfg.prefix() + "<yellow>No previous rollback or restore job recorded to undo.</yellow>");
+            return;
+        }
+        execute(sender, last.filter(), last.inverseRestore());
     }
 
     public void execute(CommandSender sender, QueryFilter baseFilter, boolean restore) {
@@ -87,7 +109,7 @@ public final class RollbackService {
 
                 JobState state = new JobState(
                         sender, lockKey, restore, prefix,
-                        plan.batches().size()
+                        plan.batches().size(), baseFilter
                 );
                 int blocksPerTick = cfg.blocksPerTick();
 
@@ -401,17 +423,19 @@ public final class RollbackService {
         final String lockKey;
         final boolean restore;
         final String prefix;
+        final QueryFilter baseFilter;
         final AtomicInteger remainingChunks;
         final AtomicInteger appliedBlocks = new AtomicInteger(0);
         final AtomicInteger appliedContainers = new AtomicInteger(0);
         final AtomicInteger skipped = new AtomicInteger(0);
         final AtomicInteger failed = new AtomicInteger(0);
 
-        JobState(CommandSender sender, String lockKey, boolean restore, String prefix, int totalChunks) {
+        JobState(CommandSender sender, String lockKey, boolean restore, String prefix, int totalChunks, QueryFilter baseFilter) {
             this.sender = sender;
             this.lockKey = lockKey;
             this.restore = restore;
             this.prefix = prefix;
+            this.baseFilter = baseFilter;
             this.remainingChunks = new AtomicInteger(totalChunks);
         }
 
@@ -433,6 +457,9 @@ public final class RollbackService {
                     LOGGER.log(Level.WARNING, "Failed to persist rolled_back flags for completed chunk", t);
                 } finally {
                     if (isFinal) {
+                        if (appliedBlocks.get() > 0 || appliedContainers.get() > 0) {
+                            undoHistory.record(senderKey(sender), baseFilter, restore);
+                        }
                         String verb = restore ? "Restore" : "Rollback";
                         String msg = prefix + "<green>" + verb + " complete:</green> "
                                 + "<white>" + appliedBlocks.get() + "</white> block(s), "

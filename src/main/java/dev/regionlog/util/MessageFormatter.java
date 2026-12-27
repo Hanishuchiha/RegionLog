@@ -9,7 +9,8 @@ import org.bukkit.command.CommandSender;
 import java.time.Duration;
 
 /**
- * Formats MiniMessage output safely, escaping untrusted strings like player names.
+ * Formats MiniMessage output safely, escaping untrusted strings like player names
+ * and world names before placing them in text or click commands.
  */
 public final class MessageFormatter {
     private static final MiniMessage MM = MiniMessage.miniMessage();
@@ -25,11 +26,27 @@ public final class MessageFormatter {
         return text == null ? "" : MM.escapeTags(text);
     }
 
+    /** Escapes single quotes and backslashes for MiniMessage quoted attribute values. */
+    public static String escapeCommandArg(String text) {
+        if (text == null) {
+            return "";
+        }
+        return text.replace("\\", "\\\\").replace("'", "\\'");
+    }
+
     public static String formatEvent(LogEvent event) {
         String ago = formatAgo(Math.max(0L, System.currentTimeMillis() - event.timestampMs()));
         String actor = escape(event.actorName());
         String rbTag = event.rolledBack() ? " <dark_gray>[RB]</dark_gray>" : "";
-        String coords = "<dark_gray>(" + event.x() + "," + event.y() + "," + event.z() + ")</dark_gray>";
+
+        String safeWorldCmd = escapeCommandArg(event.worldName());
+        String hoverWorld = escape(event.worldName());
+        String coords = "<click:run_command:'/rl tp " + safeWorldCmd + " "
+                + event.x() + " " + event.y() + " " + event.z() + "'>"
+                + "<hover:show_text:'<gray>Click to teleport to <white>" + hoverWorld
+                + " " + event.x() + " " + event.y() + " " + event.z() + "</white></gray>'>"
+                + "<dark_gray>(" + event.x() + "," + event.y() + "," + event.z() + ")</dark_gray>"
+                + "</hover></click>";
 
         if (event instanceof BlockLogEvent be) {
             String signColor = be.action().sign() >= 0 ? "<green>+</green>" : "<red>-</red>";
@@ -46,6 +63,21 @@ public final class MessageFormatter {
                     + coords + rbTag;
         }
         return "<gray>" + ago + " ago</gray> <aqua>" + actor + "</aqua> " + coords + rbTag;
+    }
+
+    public static String formatPaginationFooter(int page, boolean hasPrev, boolean hasNext, String queryTokens) {
+        String prefixTokens = (queryTokens == null || queryTokens.isBlank()) ? "" : queryTokens.trim() + " ";
+        String safeTokens = escapeCommandArg(prefixTokens);
+
+        String prevPart = hasPrev
+                ? "<click:run_command:'/rl lookup " + safeTokens + (page - 1)
+                + "'><hover:show_text:'<gray>Go to page " + (page - 1) + "</gray>'><aqua>[Prev]</aqua></hover></click>"
+                : "<dark_gray>[Prev]</dark_gray>";
+        String nextPart = hasNext
+                ? "<click:run_command:'/rl lookup " + safeTokens + (page + 1)
+                + "'><hover:show_text:'<gray>Go to page " + (page + 1) + "</gray>'><aqua>[Next]</aqua></hover></click>"
+                : "<dark_gray>[Next]</dark_gray>";
+        return prevPart + " <gray>| Page <white>" + page + "</white> |</gray> " + nextPart;
     }
 
     public static String formatAgo(long millis) {

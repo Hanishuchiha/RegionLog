@@ -71,4 +71,14 @@ class ContainerDeltaHelperTest {
         List<SlotStack<String>> fullAfter = List.of(new SlotStack<>("COBBLESTONE", 64, 64));
         assertTrue(ContainerDeltaHelper.diff(fullBefore, fullAfter).isEmpty());
     }
+
+    @Test
+    void skipsUnchangedSlotsWhenIdentical() {
+        List<SlotStack<String>> slots = List.of(
+                new SlotStack<>("STONE", 64, 64),
+                new SlotStack<>("DIRT", 32, 64),
+                new SlotStack<>("DIAMOND", 1, 64)
+        );
+        assertTrue(ContainerDeltaHelper.diff(slots, slots).isEmpty());
+    }
 }

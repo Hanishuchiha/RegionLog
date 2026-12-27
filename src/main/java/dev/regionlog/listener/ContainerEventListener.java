@@ -54,7 +54,7 @@ public final class ContainerEventListener implements Listener {
     private final LogRepository repository;
     private final TaskScheduler scheduler;
     private final Supplier<PluginConfig> configSupplier;
-    private final Map<String, Long> hopperThrottleMap = new ConcurrentHashMap<>();
+    private final Map<HopperThrottleKey, Long> hopperThrottleMap = new ConcurrentHashMap<>();
     private final Map<ContainerKey, PendingSnapshot> pendingSnapshots = new ConcurrentHashMap<>();
 
     public ContainerEventListener(
@@ -102,7 +102,13 @@ public final class ContainerEventListener implements Listener {
             return;
         }
         int topSize = top.getSize();
-        boolean touchesTop = event.getRawSlots().stream().anyMatch(slot -> slot < topSize);
+        boolean touchesTop = false;
+        for (int rawSlot : event.getRawSlots()) {
+            if (rawSlot < topSize) {
+                touchesTop = true;
+                break;
+            }
+        }
         if (!touchesTop) {
             return;
         }
@@ -145,8 +151,26 @@ public final class ContainerEventListener implements Listener {
                 snap = pending;
             }
             ItemStack[] afterRaw = cloneContents(top.getContents());
-            List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> beforeList = toSlotStacks(snap.beforeRaw());
-            List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> afterList = toSlotStacks(afterRaw);
+            // Fast pre-diff: skip identical slots before calling ItemSerializer.serialize().
+            int slotCount = Math.max(snap.beforeRaw().length, afterRaw.length);
+            List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> beforeList = new ArrayList<>();
+            List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> afterList = new ArrayList<>();
+            for (int i = 0; i < slotCount; i++) {
+                ItemStack b = i < snap.beforeRaw().length ? snap.beforeRaw()[i] : null;
+                ItemStack a = i < afterRaw.length ? afterRaw[i] : null;
+                if (slotsEqual(b, a)) {
+                    continue;
+                }
+                if (hasItem(b)) {
+                    beforeList.add(toSlotStack(b));
+                }
+                if (hasItem(a)) {
+                    afterList.add(toSlotStack(a));
+                }
+            }
+            if (beforeList.isEmpty() && afterList.isEmpty()) {
+                return;
+            }
 
             List<ContainerDeltaHelper.Delta<SerializedItemKey>> deltas = ContainerDeltaHelper.diff(beforeList, afterList);
             if (deltas.isEmpty()) {
@@ -201,8 +225,11 @@ public final class ContainerEventListener implements Listener {
         if (throttleMs <= 0L) {
             return true;
         }
-        String key = loc.getWorld().getName() + ":" + loc.getBlockX() + ":" + loc.getBlockY() + ":" + loc.getBlockZ()
-                + ":" + action.id() + ":" + mat.name();
+        HopperThrottleKey key = new HopperThrottleKey(
+                loc.getWorld().getName(),
+                loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(),
+                action.id(), mat
+        );
         Long last = hopperThrottleMap.get(key);
         if (last != null && (now - last) < throttleMs) {
             return false;
@@ -254,20 +281,24 @@ public final class ContainerEventListener implements Listener {
         return copy;
     }
 
-    private static List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> toSlotStacks(ItemStack[] contents) {
-        List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> list = new ArrayList<>(contents.length);
-        for (ItemStack stack : contents) {
-            if (!hasItem(stack)) {
-                list.add(null);
-                continue;
-            }
-            ItemStack single = stack.clone();
-            single.setAmount(1);
-            byte[] serialized = ItemSerializer.serialize(single);
-            SerializedItemKey key = new SerializedItemKey(stack.getType(), serialized);
-            list.add(new ContainerDeltaHelper.SlotStack<>(key, stack.getAmount(), Math.max(1, stack.getMaxStackSize())));
+    private static boolean slotsEqual(ItemStack a, ItemStack b) {
+        boolean aHas = hasItem(a);
+        boolean bHas = hasItem(b);
+        if (!aHas && !bHas) {
+            return true;
         }
-        return list;
+        if (aHas != bHas) {
+            return false;
+        }
+        return a.getAmount() == b.getAmount() && a.isSimilar(b);
+    }
+
+    private static ContainerDeltaHelper.SlotStack<SerializedItemKey> toSlotStack(ItemStack stack) {
+        ItemStack single = stack.clone();
+        single.setAmount(1);
+        byte[] serialized = ItemSerializer.serialize(single);
+        SerializedItemKey key = new SerializedItemKey(stack.getType(), serialized);
+        return new ContainerDeltaHelper.SlotStack<>(key, stack.getAmount(), Math.max(1, stack.getMaxStackSize()));
     }
 
     private static boolean hasItem(ItemStack stack) {
@@ -275,6 +306,9 @@ public final class ContainerEventListener implements Listener {
     }
 
     public record ContainerKey(String worldName, int x, int y, int z) {
+    }
+
+    private record HopperThrottleKey(String worldName, int x, int y, int z, int actionId, Material material) {
     }
 
     private record PendingSnapshot(

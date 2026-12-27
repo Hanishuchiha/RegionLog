@@ -38,7 +38,7 @@ class SqliteLogRepositoryTest {
     }
 
     @Test
-    void initializesWalAndSchemaVersion() {
+    void initializesWalAndSchemaVersion() throws Exception {
         Path db = tempDir.resolve("wal-test.db");
         SqliteLogRepository repo = createRepo(db, 256);
         try {
@@ -47,6 +47,20 @@ class SqliteLogRepositoryTest {
             assertEquals(1, status.schemaVersion());
             assertEquals(0L, status.blockRows());
             assertEquals(0L, status.containerRows());
+
+            // Verify composite performance indexes exist on both tables.
+            try (var conn = new org.sqlite.JDBC().connect("jdbc:sqlite:" + db.toAbsolutePath(), new java.util.Properties());
+                 var stmt = conn.createStatement();
+                 var rs = stmt.executeQuery("SELECT name FROM sqlite_master WHERE type='index'")) {
+                Set<String> indexes = new java.util.HashSet<>();
+                while (rs.next()) {
+                    indexes.add(rs.getString(1));
+                }
+                assertTrue(indexes.contains("idx_block_world_ts_xz"));
+                assertTrue(indexes.contains("idx_block_rb_world_ts"));
+                assertTrue(indexes.contains("idx_container_world_ts_xz"));
+                assertTrue(indexes.contains("idx_container_rb_world_ts"));
+            }
         } finally {
             repo.shutdown(2000L);
         }

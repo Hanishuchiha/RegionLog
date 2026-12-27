@@ -63,6 +63,23 @@ class QueryParserTest {
     }
 
     @Test
+    void buildNearArgsAppliesDefaultsAndClampsRadius() {
+        String[] defaults = RegionLogCommand.buildNearArgs(new String[]{"near"}, 100);
+        assertEquals("lookup", defaults[0]);
+        assertEquals("r:5", defaults[1]);
+        assertEquals("t:24h", defaults[2]);
+
+        String[] clamped = RegionLogCommand.buildNearArgs(new String[]{"near", "500", "2h"}, 50);
+        assertEquals("r:50", clamped[1]);
+        assertEquals("t:2h", clamped[2]);
+
+        assertThrows(IllegalArgumentException.class, () ->
+                RegionLogCommand.buildNearArgs(new String[]{"near", "-5"}, 50));
+        assertThrows(IllegalArgumentException.class, () ->
+                RegionLogCommand.buildNearArgs(new String[]{"near", "10", "badtime"}, 50));
+    }
+
+    @Test
     void capsRadiusAtConfiguredMaximum() {
         String[] args = {"rollback", "t:1h", "r:500"};
         var parsed = QueryParser.parse(args, 1, "world", 0, 64, 0, 100, 8, NOW, VALID_MATS::contains);

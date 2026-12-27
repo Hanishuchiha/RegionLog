@@ -162,8 +162,19 @@ public final class SqliteLogRepository implements LogRepository {
             }
             stmt.execute("PRAGMA busy_timeout=" + busyTimeoutMs + ";");
             stmt.execute("PRAGMA foreign_keys=ON;");
+            applyOptionalPragma(stmt, "PRAGMA cache_size=-16384;");
+            applyOptionalPragma(stmt, "PRAGMA temp_store=MEMORY;");
+            applyOptionalPragma(stmt, "PRAGMA mmap_size=67108864;");
         }
         return conn;
+    }
+
+    private void applyOptionalPragma(Statement stmt, String pragma) {
+        try {
+            stmt.execute(pragma);
+        } catch (SQLException ignored) {
+            // Optional tuning pragma not supported by this SQLite build.
+        }
     }
 
     private Connection getReadConnection() throws SQLException {
@@ -260,6 +271,11 @@ public final class SqliteLogRepository implements LogRepository {
                     ps.executeUpdate();
                 }
             }
+            // Composite indexes for fast radius rollbacks/lookups (created idempotently on upgrades too).
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_block_world_ts_xz ON block_logs(world_id, ts, x, z)");
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_block_rb_world_ts ON block_logs(rolled_back, world_id, ts)");
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_container_world_ts_xz ON container_logs(world_id, ts, x, z)");
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_container_rb_world_ts ON container_logs(rolled_back, world_id, ts)");
         }
     }
 

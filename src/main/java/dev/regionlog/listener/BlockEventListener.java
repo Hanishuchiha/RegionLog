@@ -200,14 +200,18 @@ public final class BlockEventListener implements Listener {
     }
 
     private void recordExplosion(String actor, String uuid, List<Block> blocks) {
+        if (blocks.isEmpty()) {
+            return;
+        }
         long now = System.currentTimeMillis();
+        String cachedWorldName = blocks.getFirst().getWorld().getName();
         for (Block block : blocks) {
             if (block.getType().isAir()) {
                 continue;
             }
             repository.enqueue(BlockLogEvent.create(
                     now, actor, uuid,
-                    block.getWorld().getName(),
+                    cachedWorldName,
                     block.getX(), block.getY(), block.getZ(),
                     ActionType.BLOCK_EXPLODE,
                     block.getType().name(),
@@ -223,14 +227,19 @@ public final class BlockEventListener implements Listener {
         if (!configSupplier.get().trackPiston()) {
             return;
         }
+        List<Block> blocks = event.getBlocks();
+        if (blocks.isEmpty()) {
+            return;
+        }
         long now = System.currentTimeMillis();
+        String worldName = event.getBlock().getWorld().getName();
         // Record clears first and destinations after with deterministic monotonically increasing timestamps
         // so rollback (reverse) restores destinations before clearing origins, and restore (forward) replays cleanly.
         long step = 0L;
-        for (Block block : event.getBlocks()) {
+        for (Block block : blocks) {
             repository.enqueue(BlockLogEvent.create(
                     now + (step++), "#piston", null,
-                    block.getWorld().getName(),
+                    worldName,
                     block.getX(), block.getY(), block.getZ(),
                     ActionType.PISTON_RETRACT,
                     block.getType().name(),
@@ -239,11 +248,11 @@ public final class BlockEventListener implements Listener {
                     null
             ));
         }
-        for (Block block : event.getBlocks()) {
+        for (Block block : blocks) {
             Block target = block.getRelative(event.getDirection());
             repository.enqueue(BlockLogEvent.create(
                     now + (step++), "#piston", null,
-                    target.getWorld().getName(),
+                    worldName,
                     target.getX(), target.getY(), target.getZ(),
                     ActionType.PISTON_EXTEND,
                     target.getType().name(),
@@ -259,14 +268,18 @@ public final class BlockEventListener implements Listener {
         if (!configSupplier.get().trackPiston()) {
             return;
         }
-        long now = System.currentTimeMillis();
-        long step = 0L;
         List<Block> blocks = event.getBlocks();
+        if (blocks.isEmpty()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        String worldName = event.getBlock().getWorld().getName();
+        long step = 0L;
         // Clear pulled origins first.
         for (Block block : blocks) {
             repository.enqueue(BlockLogEvent.create(
                     now + (step++), "#piston", null,
-                    block.getWorld().getName(),
+                    worldName,
                     block.getX(), block.getY(), block.getZ(),
                     ActionType.PISTON_RETRACT,
                     block.getType().name(),
@@ -281,7 +294,7 @@ public final class BlockEventListener implements Listener {
                 Block destination = block.getRelative(event.getDirection());
                 repository.enqueue(BlockLogEvent.create(
                         now + (step++), "#piston", null,
-                        destination.getWorld().getName(),
+                        worldName,
                         destination.getX(), destination.getY(), destination.getZ(),
                         ActionType.PISTON_EXTEND,
                         destination.getType().name(),
