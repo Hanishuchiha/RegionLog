@@ -20,6 +20,8 @@ public interface TaskScheduler {
 
     void runRegion(World world, int chunkX, int chunkZ, Runnable task);
 
+    ScheduledTaskHandle runRegionLater(World world, int chunkX, int chunkZ, Runnable task, long delayTicks);
+
     default void runRegion(Location location, Runnable task) {
         World world = location.getWorld();
         if (world == null) {
@@ -33,6 +35,8 @@ public interface TaskScheduler {
     void runAsync(Runnable task);
 
     ScheduledTaskHandle runAsyncTimer(Runnable task, long initialDelayMs, long periodMs);
+
+    boolean isShuttingDown();
 
     void cancelAll();
 }

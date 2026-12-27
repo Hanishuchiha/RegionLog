@@ -1,5 +1,6 @@
 package dev.regionlog.query;
 
+import dev.regionlog.command.RegionLogCommand;
 import dev.regionlog.model.ActionType;
 import org.junit.jupiter.api.Test;
 
@@ -7,6 +8,7 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -20,6 +22,7 @@ class QueryParserTest {
         var parsed = QueryParser.parse(args, 1, "world", 10, 64, -5, 100, 8, NOW, VALID_MATS::contains);
 
         assertEquals(2, parsed.page());
+        assertFalse(parsed.confirmed());
         assertTrue(parsed.warnings().isEmpty());
         assertEquals("world", parsed.filter().worldName());
         assertEquals(10, parsed.filter().centerX());
@@ -30,6 +33,33 @@ class QueryParserTest {
         assertTrue(parsed.filter().actions().contains(ActionType.CONTAINER_REMOVE));
         assertFalse(parsed.filter().actions().contains(ActionType.BLOCK_BREAK));
         assertEquals(Set.of("STONE", "DIAMOND"), parsed.filter().materials());
+    }
+
+    @Test
+    void parsesWorldFilterWildcardAndConfirmFlag() {
+        var worldParsed = QueryParser.parse(
+                new String[]{"rollback", "t:1h", "w:world_nether", "confirm"},
+                1, "world", 0, 64, 0, 100, 8, NOW, VALID_MATS::contains
+        );
+        assertEquals("world_nether", worldParsed.filter().worldName());
+        assertNull(worldParsed.filter().radius());
+        assertTrue(worldParsed.confirmed());
+
+        var wildcardParsed = QueryParser.parse(
+                new String[]{"rollback", "t:1h", "w:*", "confirm"},
+                1, "world", 0, 64, 0, 100, 8, NOW, VALID_MATS::contains
+        );
+        assertNull(wildcardParsed.filter().worldName());
+        assertTrue(wildcardParsed.confirmed());
+
+        assertThrows(IllegalArgumentException.class, () ->
+                QueryParser.parse(new String[]{"lookup", "w:world;DROP"}, 1, "world", 0, 64, 0, 50, 8, NOW, VALID_MATS::contains));
+    }
+
+    @Test
+    void safeFetchLimitPreventsIntOverflow() {
+        assertEquals(50_000, RegionLogCommand.safeFetchLimit(Integer.MAX_VALUE, 8, 50_000));
+        assertEquals(16, RegionLogCommand.safeFetchLimit(2, 8, 50_000));
     }
 
     @Test

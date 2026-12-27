@@ -2,12 +2,13 @@ package dev.regionlog.config;
 
 import org.bukkit.configuration.file.FileConfiguration;
 
+import java.nio.file.Path;
+
 /**
  * Immutable configuration snapshot loaded from config.yml.
  * Safe to share across region, async, and writer threads without synchronization.
  */
 public record PluginConfig(
-        String storageType,
         String storageFile,
         int busyTimeoutMs,
         int batchSize,
@@ -22,7 +23,6 @@ public record PluginConfig(
         int defaultLookupLimit,
         int maxQueryRows,
         int blocksPerTick,
-        int chunksPerDispatch,
         boolean trackBlock,
         boolean trackFire,
         boolean trackExplode,
@@ -35,13 +35,11 @@ public record PluginConfig(
         String prefix
 ) {
     public static PluginConfig fromFile(FileConfiguration cfg) {
-        String type = cfg.getString("storage.type", "sqlite").trim().toLowerCase();
         String file = cfg.getString("storage.file", "regionlog.db").trim();
         if (file.isEmpty()) {
             file = "regionlog.db";
         }
         return new PluginConfig(
-                type,
                 file,
                 clamp(cfg.getInt("storage.busy-timeout-ms", 5000), 100, 60_000),
                 clamp(cfg.getInt("storage.batch-size", 256), 1, 5000),
@@ -56,7 +54,6 @@ public record PluginConfig(
                 clamp(cfg.getInt("limits.default-lookup-limit", 8), 1, 50),
                 clamp(cfg.getInt("limits.max-query-rows", 50_000), 100, 500_000),
                 clamp(cfg.getInt("limits.blocks-per-tick", 250), 1, 10_000),
-                clamp(cfg.getInt("limits.chunks-per-dispatch", 8), 1, 128),
                 cfg.getBoolean("tracking.block", true),
                 cfg.getBoolean("tracking.fire", true),
                 cfg.getBoolean("tracking.explode", true),
@@ -68,6 +65,22 @@ public record PluginConfig(
                 clampLong(cfg.getLong("tracking.hopper-throttle-ms", 500L), 0L, 60_000L),
                 cfg.getString("messages.prefix", "<gray>[<aqua>RegionLog</aqua>]</gray> ")
         );
+    }
+
+    /**
+     * Resolves {@code configuredPath} safely inside {@code baseDir}, rejecting path traversal
+     * or absolute paths that escape the plugin data folder.
+     */
+    public static Path resolveConfinedPath(Path baseDir, String configuredPath) {
+        if (configuredPath == null || configuredPath.isBlank()) {
+            throw new IllegalArgumentException("storage.file cannot be empty.");
+        }
+        Path normalizedBase = baseDir.toAbsolutePath().normalize();
+        Path resolved = normalizedBase.resolve(configuredPath.trim()).normalize();
+        if (!resolved.startsWith(normalizedBase) || resolved.equals(normalizedBase)) {
+            throw new IllegalArgumentException("storage.file must stay inside the plugin data folder: " + configuredPath);
+        }
+        return resolved;
     }
 
     private static int clamp(int value, int min, int max) {

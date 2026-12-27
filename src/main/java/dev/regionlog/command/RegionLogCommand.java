@@ -14,6 +14,7 @@ import dev.regionlog.util.MessageFormatter;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -22,6 +23,7 @@ import org.bukkit.entity.Player;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.Supplier;
@@ -33,7 +35,7 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
     private static final List<String> SUBCOMMANDS = List.of(
             "inspect", "lookup", "rollback", "restore", "purge", "status", "reload"
     );
-    private static final List<String> FILTER_PREFIXES = List.of("t:", "r:", "u:", "a:", "b:");
+    private static final List<String> FILTER_PREFIXES = List.of("t:", "r:", "w:", "u:", "a:", "b:");
     private static final List<String> ACTION_SUGGESTIONS = List.of(
             "a:block", "a:+block", "a:-block", "a:container", "a:+container", "a:-container",
             "a:break", "a:place", "a:burn", "a:explode", "a:piston", "a:fluid", "a:enderman"
@@ -60,6 +62,15 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
         this.rollbackService = rollbackService;
         this.configSupplier = configSupplier;
         this.reloadAction = reloadAction;
+    }
+
+    /**
+     * Overflow-safe page fetch limit calculation.
+     */
+    public static int safeFetchLimit(int page, int pageSize, int maxQueryRows) {
+        long requested = (long) Math.max(1, page) * (long) Math.max(1, pageSize);
+        long capped = Math.min(requested, Math.max(1, maxQueryRows));
+        return (int) Math.min(capped, Integer.MAX_VALUE);
     }
 
     @Override
@@ -92,6 +103,10 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
         }
         MessageFormatter.sendMini(sender, prefix + "<red>You do not have permission (<white>" + perm + "</white>).</red>");
         return false;
+    }
+
+    private boolean hasSilentPerm(CommandSender sender, String perm) {
+        return sender.hasPermission(perm) || sender.hasPermission("regionlog.admin");
     }
 
     private void handleInspect(CommandSender sender, String prefix) {
@@ -145,18 +160,18 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
 
         int pageSize = cfg.defaultLookupLimit();
         int page = parsed.page();
-        int fetchLimit = Math.min(cfg.maxQueryRows(), page * pageSize);
+        int fetchLimit = safeFetchLimit(page, pageSize, cfg.maxQueryRows());
+        long startOffsetLong = (long) (page - 1) * (long) pageSize;
 
         scheduler.runAsync(() -> {
             List<LogEvent> results = repository.queryCombined(parsed.filter().withOrder(false, fetchLimit));
-            int from = (page - 1) * pageSize;
-            int to = Math.min(from + pageSize, results.size());
-
             sendFeedback(sender, () -> {
-                if (results.isEmpty() || from >= results.size()) {
+                if (results.isEmpty() || startOffsetLong >= results.size()) {
                     MessageFormatter.sendMini(sender, prefix + "<gray>No matching log entries on page " + page + ".</gray>");
                     return;
                 }
+                int from = (int) startOffsetLong;
+                int to = Math.min(from + pageSize, results.size());
                 MessageFormatter.sendMini(sender, prefix + "<aqua>Lookup results (page " + page + ", showing "
                         + (from + 1) + "-" + to + "):</aqua>");
                 for (int i = from; i < to; i++) {
@@ -196,9 +211,19 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
             return;
         }
 
+        String verb = restore ? "restore" : "rollback";
         if (parsed.filter().sinceEpochMs() == null) {
-            MessageFormatter.sendMini(sender, prefix + "<red>Specify a time window (e.g. <white>t:1h</white>) before running "
-                    + (restore ? "restore" : "rollback") + ".</red>");
+            MessageFormatter.sendMini(sender, prefix + "<red>Specify a time window (e.g. <white>t:1h</white>) before running " + verb + ".</red>");
+            return;
+        }
+
+        // Require either a bounded radius or explicit 'confirm' before world-wide/server-wide operations.
+        if (parsed.filter().radius() == null && !parsed.confirmed()) {
+            String scope = parsed.filter().worldName() != null
+                    ? "world <white>" + MessageFormatter.escape(parsed.filter().worldName()) + "</white>"
+                    : "<white>ALL worlds</white>";
+            MessageFormatter.sendMini(sender, prefix + "<yellow>Safety guard:</yellow> <gray>No radius specified for "
+                    + scope + ". Add <white>r:<radius></white> or append <white>confirm</white> to proceed.</gray>");
             return;
         }
 
@@ -259,9 +284,9 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
             int activeJobs = rollbackService.activeJobs();
             sendFeedback(sender, () -> {
                 MessageFormatter.sendMini(sender, prefix + "<aqua>RegionLog Status</aqua>");
-                MessageFormatter.sendMini(sender, "<gray>Mode:</gray> <white>" + scheduler.modeName()
+                MessageFormatter.sendMini(sender, "<gray>Mode:</gray> <white>" + MessageFormatter.escape(scheduler.modeName())
                         + "</white> <gray>| Schema:</gray> <white>v" + st.schemaVersion()
-                        + "</white> <gray>| Journal:</gray> <white>" + st.journalMode() + "</white>");
+                        + "</white> <gray>| Journal:</gray> <white>" + MessageFormatter.escape(st.journalMode()) + "</white>");
                 MessageFormatter.sendMini(sender, "<gray>DB Size:</gray> <white>" + MessageFormatter.formatBytes(st.dbSizeBytes())
                         + "</white> <gray>| WAL:</gray> <white>" + MessageFormatter.formatBytes(st.walSizeBytes()) + "</white>");
                 MessageFormatter.sendMini(sender, "<gray>Rows:</gray> <white>" + st.blockRows()
@@ -299,10 +324,24 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
             String partial = args[0].toLowerCase(Locale.ROOT);
             return SUBCOMMANDS.stream()
                     .filter(s -> s.startsWith(partial))
-                    .filter(s -> sender.hasPermission("regionlog." + s) || sender.hasPermission("regionlog.admin"))
+                    .filter(s -> hasSilentPerm(sender, "regionlog." + s))
                     .toList();
         }
         String sub = args[0].toLowerCase(Locale.ROOT);
+        String canonicalPerm = switch (sub) {
+            case "inspect", "i" -> "regionlog.inspect";
+            case "lookup", "l" -> "regionlog.lookup";
+            case "rollback", "rb" -> "regionlog.rollback";
+            case "restore", "rs" -> "regionlog.restore";
+            case "purge" -> "regionlog.purge";
+            case "status" -> "regionlog.status";
+            case "reload" -> "regionlog.reload";
+            default -> null;
+        };
+        if (canonicalPerm == null || !hasSilentPerm(sender, canonicalPerm)) {
+            return List.of();
+        }
+
         String last = args[args.length - 1];
         String lowerLast = last.toLowerCase(Locale.ROOT);
 
@@ -338,6 +377,28 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
                 }
                 return out;
             }
+            if (lowerLast.startsWith("w:")) {
+                List<String> out = new ArrayList<>();
+                for (World w : Bukkit.getWorlds()) {
+                    String candidate = "w:" + w.getName();
+                    if (candidate.toLowerCase(Locale.ROOT).startsWith(lowerLast)) {
+                        out.add(candidate);
+                    }
+                }
+                if ("w:*".startsWith(lowerLast)) {
+                    out.add("w:*");
+                }
+                return out;
+            }
+            if (lowerLast.startsWith("b:")) {
+                String prefixMat = lowerLast.substring(2);
+                return Arrays.stream(Material.values())
+                        .filter(Material::isBlock)
+                        .map(m -> "b:" + m.name().toLowerCase(Locale.ROOT))
+                        .filter(s -> s.startsWith("b:" + prefixMat))
+                        .limit(20)
+                        .toList();
+            }
             if (lowerLast.startsWith("t:")) {
                 return List.of("t:10m", "t:1h", "t:6h", "t:1d", "t:7d").stream()
                         .filter(s -> s.startsWith(lowerLast)).toList();
@@ -346,7 +407,11 @@ public final class RegionLogCommand implements CommandExecutor, TabCompleter {
                 return List.of("r:5", "r:10", "r:25", "r:50").stream()
                         .filter(s -> s.startsWith(lowerLast)).toList();
             }
-            return FILTER_PREFIXES.stream().filter(s -> s.startsWith(lowerLast)).toList();
+            List<String> suggestions = new ArrayList<>(FILTER_PREFIXES);
+            if (sub.equals("rollback") || sub.equals("rb") || sub.equals("restore") || sub.equals("rs")) {
+                suggestions.add("confirm");
+            }
+            return suggestions.stream().filter(s -> s.startsWith(lowerLast)).toList();
         }
 
         return List.of();

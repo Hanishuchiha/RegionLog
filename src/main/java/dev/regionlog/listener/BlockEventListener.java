@@ -224,10 +224,12 @@ public final class BlockEventListener implements Listener {
             return;
         }
         long now = System.currentTimeMillis();
+        // Record clears first and destinations after with deterministic monotonically increasing timestamps
+        // so rollback (reverse) restores destinations before clearing origins, and restore (forward) replays cleanly.
+        long step = 0L;
         for (Block block : event.getBlocks()) {
-            Block target = block.getRelative(event.getDirection());
             repository.enqueue(BlockLogEvent.create(
-                    now, "#piston", null,
+                    now + (step++), "#piston", null,
                     block.getWorld().getName(),
                     block.getX(), block.getY(), block.getZ(),
                     ActionType.PISTON_RETRACT,
@@ -236,8 +238,11 @@ public final class BlockEventListener implements Listener {
                     AIR,
                     null
             ));
+        }
+        for (Block block : event.getBlocks()) {
+            Block target = block.getRelative(event.getDirection());
             repository.enqueue(BlockLogEvent.create(
-                    now, "#piston", null,
+                    now + (step++), "#piston", null,
                     target.getWorld().getName(),
                     target.getX(), target.getY(), target.getZ(),
                     ActionType.PISTON_EXTEND,
@@ -255,9 +260,12 @@ public final class BlockEventListener implements Listener {
             return;
         }
         long now = System.currentTimeMillis();
-        for (Block block : event.getBlocks()) {
+        long step = 0L;
+        List<Block> blocks = event.getBlocks();
+        // Clear pulled origins first.
+        for (Block block : blocks) {
             repository.enqueue(BlockLogEvent.create(
-                    now, "#piston", null,
+                    now + (step++), "#piston", null,
                     block.getWorld().getName(),
                     block.getX(), block.getY(), block.getZ(),
                     ActionType.PISTON_RETRACT,
@@ -266,6 +274,22 @@ public final class BlockEventListener implements Listener {
                     AIR,
                     null
             ));
+        }
+        // Record sticky-piston destination transitions for every pulled block.
+        if (event.isSticky()) {
+            for (Block block : blocks) {
+                Block destination = block.getRelative(event.getDirection());
+                repository.enqueue(BlockLogEvent.create(
+                        now + (step++), "#piston", null,
+                        destination.getWorld().getName(),
+                        destination.getX(), destination.getY(), destination.getZ(),
+                        ActionType.PISTON_EXTEND,
+                        destination.getType().name(),
+                        destination.getBlockData().getAsString(),
+                        block.getType().name(),
+                        block.getBlockData().getAsString()
+                ));
+            }
         }
     }
 

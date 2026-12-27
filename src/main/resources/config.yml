@@ -2,7 +2,7 @@
 # Lightweight, MIT-licensed, zero-config SQLite-WAL block logger for Paper and Folia.
 
 storage:
-  type: sqlite
+  # Database file path relative to the plugin data folder (path traversal is rejected).
   file: regionlog.db
   busy-timeout-ms: 5000
   batch-size: 256
@@ -10,6 +10,7 @@ storage:
   queue-capacity: 16384
   read-threads: 2
   shutdown-drain-timeout-ms: 5000
+  # Automatic chunked purge threshold (0 disables automatic retention purges).
   retention-days: 30
   purge-batch-size: 5000
 
@@ -19,7 +20,6 @@ limits:
   default-lookup-limit: 8
   max-query-rows: 50000
   blocks-per-tick: 250
-  chunks-per-dispatch: 8
 
 tracking:
   block: true

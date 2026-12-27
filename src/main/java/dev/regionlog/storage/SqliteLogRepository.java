@@ -10,7 +10,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -18,9 +17,11 @@ import java.sql.Statement;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -38,7 +39,7 @@ import java.util.logging.Logger;
 /**
  * Zero-config SQLite-WAL implementation of {@link LogRepository}.
  * Uses one dedicated writer thread with a bounded queue and prepared-statement batching,
- * plus a separate bounded read executor with per-thread WAL reader connections.
+ * plus a separate bounded read executor with per-thread read-only WAL reader connections.
  */
 public final class SqliteLogRepository implements LogRepository {
     private static final int CURRENT_SCHEMA_VERSION = 1;
@@ -55,8 +56,11 @@ public final class SqliteLogRepository implements LogRepository {
     private final BlockingQueue<LogEvent> queue;
     private final AtomicBoolean accepting = new AtomicBoolean(false);
     private final AtomicBoolean started = new AtomicBoolean(false);
+    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private final AtomicLong droppedEvents = new AtomicLong(0L);
     private final Object writerLock = new Object();
+    private final Object flushMonitor = new Object();
+    private final AtomicLong committedBatches = new AtomicLong(0L);
 
     private final Map<String, Integer> actorCache = new ConcurrentHashMap<>();
     private final Map<String, Integer> worldCache = new ConcurrentHashMap<>();
@@ -65,10 +69,14 @@ public final class SqliteLogRepository implements LogRepository {
     private final List<Connection> readConnections = new CopyOnWriteArrayList<>();
     private final ThreadLocal<Connection> threadReadConnection = new ThreadLocal<>();
 
+    private final org.sqlite.JDBC sqliteDriver = new org.sqlite.JDBC();
     private Connection writerConnection;
     private Thread writerThread;
     private ExecutorService readExecutor;
     private String jdbcUrl;
+
+    // Package-private test hook invoked immediately before commit inside writeBatch.
+    volatile Runnable beforeCommitHook;
 
     public SqliteLogRepository(
             Path dbPath,
@@ -95,28 +103,33 @@ public final class SqliteLogRepository implements LogRepository {
             return;
         }
         try {
-            Class.forName("org.sqlite.JDBC");
-        } catch (ClassNotFoundException e) {
-            throw new IllegalStateException("SQLite JDBC driver (org.sqlite.JDBC) not found on classpath", e);
-        }
-
-        try {
             Path parent = dbPath.toAbsolutePath().getParent();
             if (parent != null) {
                 Files.createDirectories(parent);
             }
         } catch (IOException e) {
+            started.set(false);
             throw new IllegalStateException("Failed to create database directory for " + dbPath, e);
         }
 
         this.jdbcUrl = "jdbc:sqlite:" + dbPath.toAbsolutePath();
 
         synchronized (writerLock) {
+            Connection conn = null;
             try {
-                writerConnection = openConfiguredConnection(false);
-                applySchema(writerConnection);
-                writerConnection.setAutoCommit(false);
+                conn = openConfiguredConnection(false);
+                applySchema(conn);
+                conn.setAutoCommit(false);
+                writerConnection = conn;
             } catch (SQLException e) {
+                if (conn != null) {
+                    try {
+                        conn.close();
+                    } catch (SQLException closeEx) {
+                        e.addSuppressed(closeEx);
+                    }
+                }
+                started.set(false);
                 throw new IllegalStateException("Failed to initialize SQLite database at " + dbPath, e);
             }
         }
@@ -134,11 +147,17 @@ public final class SqliteLogRepository implements LogRepository {
     }
 
     private Connection openConfiguredConnection(boolean readOnly) throws SQLException {
-        Connection conn = DriverManager.getConnection(jdbcUrl);
+        // Connect directly via the bundled driver instance to avoid JVM-wide DriverManager clashes.
+        Connection conn = sqliteDriver.connect(jdbcUrl, new Properties());
+        if (conn == null) {
+            throw new SQLException("SQLite driver returned null connection for " + jdbcUrl);
+        }
         try (Statement stmt = conn.createStatement()) {
             if (!readOnly) {
                 stmt.execute("PRAGMA journal_mode=WAL;");
                 stmt.execute("PRAGMA synchronous=NORMAL;");
+            } else {
+                stmt.execute("PRAGMA query_only=ON;");
             }
             stmt.execute("PRAGMA busy_timeout=" + busyTimeoutMs + ";");
             stmt.execute("PRAGMA foreign_keys=ON;");
@@ -263,6 +282,7 @@ public final class SqliteLogRepository implements LogRepository {
         List<LogEvent> batch = new ArrayList<>(batchSize);
         while (accepting.get() || !queue.isEmpty()) {
             try {
+                // Only one thread drains the queue in FIFO order so commits never reorder.
                 LogEvent first = queue.poll(flushIntervalMs, TimeUnit.MILLISECONDS);
                 if (first != null) {
                     batch.add(first);
@@ -272,24 +292,60 @@ public final class SqliteLogRepository implements LogRepository {
                     writeBatch(batch);
                     batch.clear();
                 }
+                notifyFlushWaiters();
             } catch (InterruptedException ignored) {
                 if (!accepting.get()) {
-                    // Drain remaining items before exiting.
-                    queue.drainTo(batch, batchSize);
-                    if (!batch.isEmpty()) {
-                        writeBatch(batch);
-                        batch.clear();
+                    while (!queue.isEmpty()) {
+                        queue.drainTo(batch, batchSize);
+                        if (!batch.isEmpty()) {
+                            writeBatch(batch);
+                            batch.clear();
+                        }
                     }
+                    notifyFlushWaiters();
                 }
             } catch (Exception e) {
                 logger.log(Level.WARNING, "RegionLog writer batch failed", e);
-                batch.clear();
+                if (!batch.isEmpty()) {
+                    droppedEvents.addAndGet(batch.size());
+                    batch.clear();
+                }
+                notifyFlushWaiters();
             }
+        }
+        notifyFlushWaiters();
+    }
+
+    private void notifyFlushWaiters() {
+        synchronized (flushMonitor) {
+            flushMonitor.notifyAll();
         }
     }
 
     @Override
     public int flushNow() {
+        // Coordinate with writerThread so FIFO ordering is preserved.
+        if (writerThread != null && writerThread.isAlive() && Thread.currentThread() != writerThread) {
+            long startCommitted = committedBatches.get();
+            writerThread.interrupt();
+            long deadline = System.currentTimeMillis() + Math.max(500L, busyTimeoutMs);
+            synchronized (flushMonitor) {
+                while (!queue.isEmpty() && writerThread.isAlive() && System.currentTimeMillis() < deadline) {
+                    try {
+                        flushMonitor.wait(25L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+            return (int) Math.max(0L, committedBatches.get() - startCommitted);
+        }
+        // Fallback when writer thread has already exited (e.g. final shutdown drain).
+        return drainDirect();
+    }
+
+    private int drainDirect() {
         int total = 0;
         List<LogEvent> batch = new ArrayList<>(batchSize);
         while (true) {
@@ -307,8 +363,13 @@ public final class SqliteLogRepository implements LogRepository {
     private void writeBatch(List<LogEvent> batch) {
         synchronized (writerLock) {
             if (writerConnection == null) {
+                droppedEvents.addAndGet(batch.size());
                 return;
             }
+            Map<String, Integer> stagedActors = new HashMap<>();
+            Map<String, Integer> stagedWorlds = new HashMap<>();
+            Map<String, Integer> stagedMaterials = new HashMap<>();
+
             try (PreparedStatement blockPs = writerConnection.prepareStatement("""
                     INSERT INTO block_logs(
                         ts, actor_id, world_id, x, y, z, action,
@@ -326,12 +387,12 @@ public final class SqliteLogRepository implements LogRepository {
                 int containerCount = 0;
 
                 for (LogEvent event : batch) {
-                    int actorId = resolveActorId(writerConnection, event.actorName(), event.actorUuid());
-                    int worldId = resolveNamedId(writerConnection, "worlds", worldCache, event.worldName());
+                    int actorId = resolveActorId(writerConnection, stagedActors, event.actorName(), event.actorUuid());
+                    int worldId = resolveNamedId(writerConnection, "worlds", worldCache, stagedWorlds, event.worldName());
 
                     if (event instanceof BlockLogEvent be) {
-                        int oldMatId = resolveNamedId(writerConnection, "materials", materialCache, be.oldMaterial());
-                        int newMatId = resolveNamedId(writerConnection, "materials", materialCache, be.newMaterial());
+                        int oldMatId = resolveNamedId(writerConnection, "materials", materialCache, stagedMaterials, be.oldMaterial());
+                        int newMatId = resolveNamedId(writerConnection, "materials", materialCache, stagedMaterials, be.newMaterial());
                         blockPs.setLong(1, be.timestampMs());
                         blockPs.setInt(2, actorId);
                         blockPs.setInt(3, worldId);
@@ -355,8 +416,8 @@ public final class SqliteLogRepository implements LogRepository {
                         blockPs.addBatch();
                         blockCount++;
                     } else if (event instanceof ContainerLogEvent ce) {
-                        int containerMatId = resolveNamedId(writerConnection, "materials", materialCache, ce.containerMaterial());
-                        int itemMatId = resolveNamedId(writerConnection, "materials", materialCache, ce.itemMaterial());
+                        int containerMatId = resolveNamedId(writerConnection, "materials", materialCache, stagedMaterials, ce.containerMaterial());
+                        int itemMatId = resolveNamedId(writerConnection, "materials", materialCache, stagedMaterials, ce.itemMaterial());
                         containerPs.setLong(1, ce.timestampMs());
                         containerPs.setInt(2, actorId);
                         containerPs.setInt(3, worldId);
@@ -385,23 +446,52 @@ public final class SqliteLogRepository implements LogRepository {
                 if (containerCount > 0) {
                     containerPs.executeBatch();
                 }
+
+                Runnable hook = this.beforeCommitHook;
+                if (hook != null) {
+                    hook.run();
+                }
+
                 writerConnection.commit();
-            } catch (SQLException e) {
+                // Promote staged lookup IDs ONLY after commit succeeds so rollbacks never poison caches.
+                actorCache.putAll(stagedActors);
+                worldCache.putAll(stagedWorlds);
+                materialCache.putAll(stagedMaterials);
+                committedBatches.incrementAndGet();
+            } catch (Exception e) {
                 try {
                     writerConnection.rollback();
                 } catch (SQLException rollbackEx) {
                     e.addSuppressed(rollbackEx);
                 }
-                logger.log(Level.WARNING, "Failed to write batch of " + batch.size() + " events to SQLite", e);
+                droppedEvents.addAndGet(batch.size());
+                logger.log(Level.WARNING, "Failed to write batch of " + batch.size() + " events to SQLite (rolled back)", e);
             }
         }
     }
 
-    private int resolveActorId(Connection conn, String name, String uuid) throws SQLException {
+    int cachedActorCount() {
+        return actorCache.size();
+    }
+
+    boolean isActorCached(String name) {
+        return actorCache.containsKey(name.toLowerCase(Locale.ROOT));
+    }
+
+    private int resolveActorId(
+            Connection conn,
+            Map<String, Integer> staged,
+            String name,
+            String uuid
+    ) throws SQLException {
         String key = name.toLowerCase(Locale.ROOT);
         Integer cached = actorCache.get(key);
         if (cached != null) {
             return cached;
+        }
+        Integer pending = staged.get(key);
+        if (pending != null) {
+            return pending;
         }
         try (PreparedStatement insert = conn.prepareStatement(
                 "INSERT OR IGNORE INTO actors(name, uuid) VALUES (?, ?)"
@@ -421,7 +511,7 @@ public final class SqliteLogRepository implements LogRepository {
             try (ResultSet rs = select.executeQuery()) {
                 if (rs.next()) {
                     int id = rs.getInt(1);
-                    actorCache.put(key, id);
+                    staged.put(key, id);
                     return id;
                 }
             }
@@ -429,12 +519,21 @@ public final class SqliteLogRepository implements LogRepository {
         throw new SQLException("Failed to resolve actor id for " + name);
     }
 
-    private int resolveNamedId(Connection conn, String table, Map<String, Integer> cache, String value) throws SQLException {
+    private int resolveNamedId(
+            Connection conn,
+            String table,
+            Map<String, Integer> cache,
+            Map<String, Integer> staged,
+            String value
+    ) throws SQLException {
         Integer cached = cache.get(value);
         if (cached != null) {
             return cached;
         }
-        // Table name is strictly internal constant ("worlds" or "materials"), never user input.
+        Integer pending = staged.get(value);
+        if (pending != null) {
+            return pending;
+        }
         String insertSql = switch (table) {
             case "worlds" -> "INSERT OR IGNORE INTO worlds(name) VALUES (?)";
             case "materials" -> "INSERT OR IGNORE INTO materials(name) VALUES (?)";
@@ -454,7 +553,7 @@ public final class SqliteLogRepository implements LogRepository {
             try (ResultSet rs = select.executeQuery()) {
                 if (rs.next()) {
                     int id = rs.getInt(1);
-                    cache.put(value, id);
+                    staged.put(value, id);
                     return id;
                 }
             }
@@ -490,7 +589,8 @@ public final class SqliteLogRepository implements LogRepository {
             }
             Comparator<LogEvent> cmp = Comparator
                     .comparingLong(LogEvent::timestampMs)
-                    .thenComparingLong(LogEvent::id);
+                    .thenComparingLong(LogEvent::id)
+                    .thenComparingInt(e -> e instanceof BlockLogEvent ? 0 : 1);
             if (!filter.ascending()) {
                 cmp = cmp.reversed();
             }
@@ -714,37 +814,35 @@ public final class SqliteLogRepository implements LogRepository {
         if (ids == null || ids.isEmpty()) {
             return;
         }
-        synchronized (writerLock) {
-            if (writerConnection == null) {
-                return;
-            }
-            int flag = rolledBack ? 1 : 0;
-            try {
-                for (int i = 0; i < ids.size(); i += UPDATE_CHUNK_SIZE) {
-                    int end = Math.min(i + UPDATE_CHUNK_SIZE, ids.size());
-                    List<Long> chunk = ids.subList(i, end);
-                    String placeholders = String.join(",", chunk.stream().map(x -> "?").toList());
-                    String sql = switch (table) {
-                        case "block_logs" -> "UPDATE block_logs SET rolled_back = ? WHERE id IN (" + placeholders + ")";
-                        case "container_logs" -> "UPDATE container_logs SET rolled_back = ? WHERE id IN (" + placeholders + ")";
-                        default -> throw new IllegalArgumentException("Unexpected table: " + table);
-                    };
-                    try (PreparedStatement ps = writerConnection.prepareStatement(sql)) {
-                        ps.setInt(1, flag);
-                        for (int j = 0; j < chunk.size(); j++) {
-                            ps.setLong(j + 2, chunk.get(j));
-                        }
-                        ps.executeUpdate();
+        int flag = rolledBack ? 1 : 0;
+        for (int i = 0; i < ids.size(); i += UPDATE_CHUNK_SIZE) {
+            int end = Math.min(i + UPDATE_CHUNK_SIZE, ids.size());
+            List<Long> chunk = ids.subList(i, end);
+            String placeholders = String.join(",", chunk.stream().map(x -> "?").toList());
+            String sql = switch (table) {
+                case "block_logs" -> "UPDATE block_logs SET rolled_back = ? WHERE id IN (" + placeholders + ")";
+                case "container_logs" -> "UPDATE container_logs SET rolled_back = ? WHERE id IN (" + placeholders + ")";
+                default -> throw new IllegalArgumentException("Unexpected table: " + table);
+            };
+            synchronized (writerLock) {
+                if (writerConnection == null) {
+                    return;
+                }
+                try (PreparedStatement ps = writerConnection.prepareStatement(sql)) {
+                    ps.setInt(1, flag);
+                    for (int j = 0; j < chunk.size(); j++) {
+                        ps.setLong(j + 2, chunk.get(j));
                     }
+                    ps.executeUpdate();
+                    writerConnection.commit();
+                } catch (SQLException e) {
+                    try {
+                        writerConnection.rollback();
+                    } catch (SQLException ex) {
+                        e.addSuppressed(ex);
+                    }
+                    throw new IllegalStateException("Failed to update rolled_back flag in " + table, e);
                 }
-                writerConnection.commit();
-            } catch (SQLException e) {
-                try {
-                    writerConnection.rollback();
-                } catch (SQLException ex) {
-                    e.addSuppressed(ex);
-                }
-                throw new IllegalStateException("Failed to update rolled_back flag in " + table, e);
             }
         }
     }
@@ -756,65 +854,64 @@ public final class SqliteLogRepository implements LogRepository {
         long containerDeleted = 0;
         int batches = 0;
 
+        // Acquire/release writerLock per batch so live event writes are never starved during purge.
+        while (!shuttingDown.get()) {
+            int deleted = deleteBatch("block_logs", cutoffEpochMs, safeBatch);
+            if (deleted <= 0) {
+                break;
+            }
+            blockDeleted += deleted;
+            batches++;
+        }
+        while (!shuttingDown.get()) {
+            int deleted = deleteBatch("container_logs", cutoffEpochMs, safeBatch);
+            if (deleted <= 0) {
+                break;
+            }
+            containerDeleted += deleted;
+            batches++;
+        }
+        return new PurgeResult(blockDeleted, containerDeleted, batches);
+    }
+
+    private int deleteBatch(String table, long cutoffEpochMs, int safeBatch) {
+        // Query uses idx_block_ts / idx_container_ts directly without ORDER BY id mismatch.
+        String sql = switch (table) {
+            case "block_logs" -> "DELETE FROM block_logs WHERE id IN (SELECT id FROM block_logs WHERE ts < ? LIMIT ?)";
+            case "container_logs" -> "DELETE FROM container_logs WHERE id IN (SELECT id FROM container_logs WHERE ts < ? LIMIT ?)";
+            default -> throw new IllegalArgumentException("Unexpected table: " + table);
+        };
         synchronized (writerLock) {
             if (writerConnection == null) {
-                return new PurgeResult(0, 0, 0);
+                return 0;
             }
-            try {
-                while (true) {
-                    int deleted;
-                    try (PreparedStatement ps = writerConnection.prepareStatement(
-                            "DELETE FROM block_logs WHERE id IN (SELECT id FROM block_logs WHERE ts < ? ORDER BY id LIMIT ?)"
-                    )) {
-                        ps.setLong(1, cutoffEpochMs);
-                        ps.setInt(2, safeBatch);
-                        deleted = ps.executeUpdate();
-                    }
-                    writerConnection.commit();
-                    if (deleted <= 0) {
-                        break;
-                    }
-                    blockDeleted += deleted;
-                    batches++;
-                }
-                while (true) {
-                    int deleted;
-                    try (PreparedStatement ps = writerConnection.prepareStatement(
-                            "DELETE FROM container_logs WHERE id IN (SELECT id FROM container_logs WHERE ts < ? ORDER BY id LIMIT ?)"
-                    )) {
-                        ps.setLong(1, cutoffEpochMs);
-                        ps.setInt(2, safeBatch);
-                        deleted = ps.executeUpdate();
-                    }
-                    writerConnection.commit();
-                    if (deleted <= 0) {
-                        break;
-                    }
-                    containerDeleted += deleted;
-                    batches++;
-                }
+            try (PreparedStatement ps = writerConnection.prepareStatement(sql)) {
+                ps.setLong(1, cutoffEpochMs);
+                ps.setInt(2, safeBatch);
+                int deleted = ps.executeUpdate();
+                writerConnection.commit();
+                return deleted;
             } catch (SQLException e) {
                 try {
                     writerConnection.rollback();
                 } catch (SQLException ex) {
                     e.addSuppressed(ex);
                 }
-                throw new IllegalStateException("Failed to purge old records", e);
+                throw new IllegalStateException("Failed to purge old records from " + table, e);
             }
         }
-        return new PurgeResult(blockDeleted, containerDeleted, batches);
     }
 
     @Override
     public StorageStatus status() {
-        long dbBytes = fileSize(dbPath);
-        long walBytes = fileSize(Path.of(dbPath.toString() + "-wal"));
-        String journalMode = "unknown";
-        int schemaVersion = 0;
-        long blockRows = 0L;
-        long containerRows = 0L;
+        return runOnReader(() -> {
+            long dbBytes = fileSize(dbPath);
+            long walBytes = fileSize(Path.of(dbPath.toString() + "-wal"));
+            String journalMode = "unknown";
+            int schemaVersion = 0;
+            long blockRows = 0L;
+            long containerRows = 0L;
 
-        try {
             Connection conn = getReadConnection();
             try (Statement stmt = conn.createStatement()) {
                 try (ResultSet rs = stmt.executeQuery("PRAGMA journal_mode")) {
@@ -838,21 +935,18 @@ public final class SqliteLogRepository implements LogRepository {
                     }
                 }
             }
-        } catch (SQLException e) {
-            logger.log(Level.WARNING, "Failed to query SQLite status metrics", e);
-        }
-
-        return new StorageStatus(
-                dbBytes,
-                walBytes,
-                journalMode,
-                schemaVersion,
-                queue.size(),
-                queueCapacity,
-                droppedEvents.get(),
-                blockRows,
-                containerRows
-        );
+            return new StorageStatus(
+                    dbBytes,
+                    walBytes,
+                    journalMode,
+                    schemaVersion,
+                    queue.size(),
+                    queueCapacity,
+                    droppedEvents.get(),
+                    blockRows,
+                    containerRows
+            );
+        });
     }
 
     private long fileSize(Path path) {
@@ -865,6 +959,7 @@ public final class SqliteLogRepository implements LogRepository {
 
     @Override
     public void shutdown(long drainTimeoutMs) {
+        shuttingDown.set(true);
         accepting.set(false);
         if (writerThread != null) {
             writerThread.interrupt();
@@ -874,8 +969,8 @@ public final class SqliteLogRepository implements LogRepository {
                 Thread.currentThread().interrupt();
             }
         }
-        // Final synchronous drain if anything remained
-        flushNow();
+        // Final synchronous drain if anything remained after thread join timeout.
+        drainDirect();
 
         if (readExecutor != null) {
             readExecutor.shutdown();

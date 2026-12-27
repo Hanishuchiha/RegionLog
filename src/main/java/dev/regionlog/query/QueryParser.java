@@ -15,22 +15,23 @@ import java.util.regex.Pattern;
 
 /**
  * Parses RegionLog CLI filter expressions:
- * {@code t:<time> r:<radius> u:<player|#cause> a:<action> b:<material> [page]}
+ * {@code t:<time> r:<radius> w:<world> u:<player|#cause> a:<action> b:<material> [page] [confirm]}
  */
 public final class QueryParser {
     private static final Pattern VALID_ACTOR = Pattern.compile("^#?[A-Za-z0-9_\\-]{1,32}$");
     private static final Pattern VALID_MATERIAL = Pattern.compile("^[A-Z0-9_]{1,64}$");
+    private static final Pattern VALID_WORLD = Pattern.compile("^[A-Za-z0-9_\\-./]{1,64}$");
 
     private QueryParser() {
     }
 
-    public record ParsedQuery(QueryFilter filter, int page, List<String> warnings) {
+    public record ParsedQuery(QueryFilter filter, int page, boolean confirmed, List<String> warnings) {
     }
 
     public static ParsedQuery parse(
             String[] args,
             int startIndex,
-            String worldName,
+            String defaultWorldName,
             int centerX,
             int centerY,
             int centerZ,
@@ -39,17 +40,23 @@ public final class QueryParser {
             long nowEpochMs,
             Predicate<String> materialValidator
     ) {
+        String worldName = defaultWorldName;
         Integer radius = null;
         Long sinceEpochMs = null;
         String actor = null;
         Set<ActionType> actions = EnumSet.noneOf(ActionType.class);
         Set<String> materials = new LinkedHashSet<>();
         int page = 1;
+        boolean confirmed = false;
         List<String> warnings = new ArrayList<>();
 
         for (int i = startIndex; i < args.length; i++) {
             String raw = args[i].trim();
             if (raw.isEmpty()) {
+                continue;
+            }
+            if (raw.equalsIgnoreCase("confirm")) {
+                confirmed = true;
                 continue;
             }
             int colon = raw.indexOf(':');
@@ -62,7 +69,7 @@ public final class QueryParser {
                     page = parsedPage;
                     continue;
                 } catch (NumberFormatException ignored) {
-                    throw new IllegalArgumentException("Unknown argument: '" + raw + "'. Use t:, r:, u:, a:, b: filters.");
+                    throw new IllegalArgumentException("Unknown argument: '" + raw + "'. Use t:, r:, w:, u:, a:, b: filters.");
                 }
             }
 
@@ -93,6 +100,15 @@ public final class QueryParser {
                     }
                     radius = r;
                 }
+                case "w", "world" -> {
+                    if (value.equals("*")) {
+                        worldName = null;
+                    } else if (!VALID_WORLD.matcher(value).matches()) {
+                        throw new IllegalArgumentException("Invalid world filter: '" + value + "'.");
+                    } else {
+                        worldName = value;
+                    }
+                }
                 case "u", "user" -> {
                     if (!VALID_ACTOR.matcher(value).matches()) {
                         throw new IllegalArgumentException("Invalid user/cause filter: '" + value + "'.");
@@ -101,16 +117,20 @@ public final class QueryParser {
                 }
                 case "a", "action" -> parseActions(value, actions);
                 case "b", "block" -> parseMaterials(value, materials, materialValidator);
-                default -> throw new IllegalArgumentException("Unknown filter key: '" + key + ":'. Valid keys: t, r, u, a, b.");
+                default -> throw new IllegalArgumentException("Unknown filter key: '" + key + ":'. Valid keys: t, r, w, u, a, b.");
             }
         }
 
+        // Only apply spatial center when radius is specified AND we are querying the sender's world.
+        boolean useCenter = radius != null && defaultWorldName != null
+                && (worldName == null || worldName.equals(defaultWorldName));
+
         QueryFilter filter = new QueryFilter(
                 worldName,
-                radius != null ? centerX : null,
-                radius != null ? centerY : null,
-                radius != null ? centerZ : null,
-                radius,
+                useCenter ? centerX : null,
+                useCenter ? centerY : null,
+                useCenter ? centerZ : null,
+                useCenter ? radius : null,
                 sinceEpochMs,
                 actor,
                 actions,
@@ -119,7 +139,7 @@ public final class QueryParser {
                 defaultLimit,
                 false
         );
-        return new ParsedQuery(filter, page, List.copyOf(warnings));
+        return new ParsedQuery(filter, page, confirmed, List.copyOf(warnings));
     }
 
     private static void parseActions(String raw, Set<ActionType> target) {

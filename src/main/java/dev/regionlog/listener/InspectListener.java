@@ -65,6 +65,11 @@ public final class InspectListener implements Listener {
         if (!inspectors.contains(player.getUniqueId())) {
             return;
         }
+        if (!player.hasPermission("regionlog.inspect") && !player.hasPermission("regionlog.admin")) {
+            inspectors.remove(player.getUniqueId());
+            MessageFormatter.sendMini(player, configSupplier.get().prefix() + "<yellow>Inspect mode disabled (permission revoked).</yellow>");
+            return;
+        }
         if (event.getAction() != Action.LEFT_CLICK_BLOCK && event.getAction() != Action.RIGHT_CLICK_BLOCK) {
             return;
         }

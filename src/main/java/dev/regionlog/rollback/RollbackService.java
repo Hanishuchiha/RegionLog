@@ -25,23 +25,23 @@ import org.bukkit.inventory.ItemStack;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Executes chunk-grouped rollback and restore jobs safely on owning Folia/Paper region threads.
- * Prevents conflicting concurrent jobs via an overlap lock.
+ * Prevents conflicting concurrent jobs via {@link WorldLockManager}, persists rolled_back flags
+ * per completed chunk, and guards against partial container mutations and cross-region double chests.
  */
 public final class RollbackService {
+    private static final Logger LOGGER = Logger.getLogger("RegionLog");
+
     private final LogRepository repository;
     private final TaskScheduler scheduler;
     private final Supplier<PluginConfig> configSupplier;
-
-    private final Set<String> activeWorlds = ConcurrentHashMap.newKeySet();
-    private final AtomicInteger activeJobCount = new AtomicInteger(0);
+    private final WorldLockManager lockManager = new WorldLockManager();
 
     public RollbackService(
             LogRepository repository,
@@ -54,21 +54,20 @@ public final class RollbackService {
     }
 
     public int activeJobs() {
-        return activeJobCount.get();
+        return lockManager.activeCount();
     }
 
     public void execute(CommandSender sender, QueryFilter baseFilter, boolean restore) {
         PluginConfig cfg = configSupplier.get();
         String prefix = cfg.prefix();
-        String lockKey = baseFilter.worldName() != null ? baseFilter.worldName() : "*";
+        String lockKey = baseFilter.worldName() != null ? baseFilter.worldName() : WorldLockManager.ALL_WORLDS;
 
-        if (!activeWorlds.add(lockKey)) {
-            sendFeedback(sender, prefix + "<red>Another rollback/restore job is already active in <white>"
+        if (!lockManager.tryAcquire(lockKey)) {
+            sendFeedback(sender, prefix + "<red>Another rollback/restore job conflicts with <white>"
                     + MessageFormatter.escape(lockKey) + "</white>. Wait for it to finish.</red>");
             return;
         }
 
-        activeJobCount.incrementAndGet();
         String verb = restore ? "restore" : "rollback";
 
         scheduler.runAsync(() -> {
@@ -87,23 +86,17 @@ public final class RollbackService {
                 sendFeedback(sender, prefix + "<aqua>Starting " + verb + " of <white>" + plan.totalEvents()
                         + "</white> event(s) across <white>" + plan.batches().size() + "</white> chunk(s)...</aqua>");
 
-                AtomicInteger remainingChunks = new AtomicInteger(plan.batches().size());
-                AtomicInteger appliedBlocks = new AtomicInteger(0);
-                AtomicInteger appliedContainers = new AtomicInteger(0);
-                AtomicInteger skipped = new AtomicInteger(0);
-                List<Long> blockIds = java.util.Collections.synchronizedList(new ArrayList<>());
-                List<Long> containerIds = java.util.Collections.synchronizedList(new ArrayList<>());
-
+                JobState state = new JobState(
+                        sender, lockKey, restore, prefix,
+                        plan.batches().size()
+                );
                 int blocksPerTick = cfg.blocksPerTick();
 
                 for (RollbackPlanner.ChunkBatch batch : plan.batches()) {
                     World world = Bukkit.getWorld(batch.chunk().worldName());
                     if (world == null) {
-                        skipped.addAndGet(batch.events().size());
-                        if (remainingChunks.decrementAndGet() == 0) {
-                            complete(sender, lockKey, restore, blockIds, containerIds,
-                                    appliedBlocks.get(), appliedContainers.get(), skipped.get(), prefix);
-                        }
+                        state.skipped.addAndGet(batch.events().size());
+                        state.completeChunk(List.of(), List.of());
                         continue;
                     }
 
@@ -114,22 +107,15 @@ public final class RollbackService {
                             batch.events(),
                             0,
                             blocksPerTick,
-                            restore,
-                            appliedBlocks,
-                            appliedContainers,
-                            skipped,
-                            blockIds,
-                            containerIds,
-                            () -> {
-                                if (remainingChunks.decrementAndGet() == 0) {
-                                    complete(sender, lockKey, restore, blockIds, containerIds,
-                                            appliedBlocks.get(), appliedContainers.get(), skipped.get(), prefix);
-                                }
-                            }
+                            state,
+                            new ArrayList<>(),
+                            new ArrayList<>()
                     );
                 }
-            } catch (Exception e) {
-                finishJob(sender, lockKey, prefix + "<red>" + verb + " failed: " + MessageFormatter.escape(e.getMessage()) + "</red>");
+            } catch (Throwable t) {
+                LOGGER.log(Level.WARNING, "Rollback job failed during planning for " + lockKey, t);
+                finishJob(sender, lockKey, prefix + "<red>" + verb + " failed: "
+                        + MessageFormatter.escape(t.getMessage()) + "</red>");
             }
         });
     }
@@ -141,43 +127,95 @@ public final class RollbackService {
             List<LogEvent> events,
             int offset,
             int cap,
-            boolean restore,
-            AtomicInteger appliedBlocks,
-            AtomicInteger appliedContainers,
-            AtomicInteger skipped,
-            List<Long> blockIds,
-            List<Long> containerIds,
-            Runnable onChunkDone
+            JobState state,
+            List<Long> chunkBlockIds,
+            List<Long> chunkContainerIds
     ) {
+        if (scheduler.isShuttingDown()) {
+            state.skipped.addAndGet(events.size() - offset);
+            state.completeChunk(chunkBlockIds, chunkContainerIds);
+            return;
+        }
+
         scheduler.runRegion(world, chunkX, chunkZ, () -> {
             int end = Math.min(offset + cap, events.size());
-            for (int i = offset; i < end; i++) {
-                LogEvent event = events.get(i);
-                if (event instanceof BlockLogEvent be) {
-                    if (applyBlockEvent(world, be, restore)) {
-                        appliedBlocks.incrementAndGet();
-                        blockIds.add(be.id());
-                    } else {
-                        skipped.incrementAndGet();
-                    }
-                } else if (event instanceof ContainerLogEvent ce) {
-                    if (applyContainerEvent(world, ce, restore)) {
-                        appliedContainers.incrementAndGet();
-                        containerIds.add(ce.id());
-                    } else {
-                        skipped.incrementAndGet();
+            boolean failedSlice = false;
+            int pendingCrossRegion = 0;
+            AtomicInteger crossRegionRemaining = new AtomicInteger(0);
+            try {
+                for (int i = offset; i < end; i++) {
+                    LogEvent event = events.get(i);
+                    if (event instanceof BlockLogEvent be) {
+                        if (applyBlockEvent(world, be, state.restore)) {
+                            state.appliedBlocks.incrementAndGet();
+                            chunkBlockIds.add(be.id());
+                        } else {
+                            state.skipped.incrementAndGet();
+                        }
+                    } else if (event instanceof ContainerLogEvent ce) {
+                        Block block = world.getBlockAt(ce.x(), ce.y(), ce.z());
+                        Location normalized = ContainerCoords.normalize(block);
+                        if (normalized == null || normalized.getWorld() == null) {
+                            state.skipped.incrementAndGet();
+                            continue;
+                        }
+                        int normChunkX = normalized.getBlockX() >> 4;
+                        int normChunkZ = normalized.getBlockZ() >> 4;
+
+                        if (normChunkX != chunkX || normChunkZ != chunkZ) {
+                            // Double chest spans into an adjacent region chunk: re-dispatch to owning region.
+                            pendingCrossRegion++;
+                            crossRegionRemaining.incrementAndGet();
+                            final int nx = normalized.getBlockX();
+                            final int ny = normalized.getBlockY();
+                            final int nz = normalized.getBlockZ();
+                            final World nw = normalized.getWorld();
+                            scheduler.runRegion(nw, normChunkX, normChunkZ, () -> {
+                                try {
+                                    Block targetBlock = nw.getBlockAt(nx, ny, nz);
+                                    if (applyContainerEventAtBlock(targetBlock, ce, state.restore)) {
+                                        state.appliedContainers.incrementAndGet();
+                                        synchronized (chunkContainerIds) {
+                                            chunkContainerIds.add(ce.id());
+                                        }
+                                    } else {
+                                        state.skipped.incrementAndGet();
+                                    }
+                                } catch (Throwable t) {
+                                    LOGGER.log(Level.WARNING, "Cross-region container rollback failed for event " + ce.id(), t);
+                                    state.failed.incrementAndGet();
+                                } finally {
+                                    if (crossRegionRemaining.decrementAndGet() == 0 && end >= events.size()) {
+                                        state.completeChunk(chunkBlockIds, chunkContainerIds);
+                                    }
+                                }
+                            });
+                        } else if (applyContainerEventAtBlock(normalized.getBlock(), ce, state.restore)) {
+                            state.appliedContainers.incrementAndGet();
+                            chunkContainerIds.add(ce.id());
+                        } else {
+                            state.skipped.incrementAndGet();
+                        }
                     }
                 }
-            }
-            if (end < events.size()) {
-                // Schedule next slice cleanly on the owning region without blocking the tick
-                scheduler.runGlobalLater(() -> dispatchChunkEvents(
-                        world, chunkX, chunkZ, events, end, cap, restore,
-                        appliedBlocks, appliedContainers, skipped,
-                        blockIds, containerIds, onChunkDone
-                ), 1L);
-            } else {
-                onChunkDone.run();
+            } catch (Throwable t) {
+                failedSlice = true;
+                state.failed.incrementAndGet();
+                LOGGER.log(Level.WARNING, "Exception while applying region slice in " + world.getName()
+                        + " [" + chunkX + "," + chunkZ + "]", t);
+            } finally {
+                if (!failedSlice && end < events.size() && !scheduler.isShuttingDown()) {
+                    // Schedule next slice directly on the owning region (no bounce through GlobalRegionScheduler).
+                    scheduler.runRegionLater(world, chunkX, chunkZ, () -> dispatchChunkEvents(
+                            world, chunkX, chunkZ, events, end, cap,
+                            state, chunkBlockIds, chunkContainerIds
+                    ), 1L);
+                } else if (pendingCrossRegion == 0 || crossRegionRemaining.get() == 0) {
+                    if (end < events.size()) {
+                        state.skipped.addAndGet(events.size() - end);
+                    }
+                    state.completeChunk(chunkBlockIds, chunkContainerIds);
+                }
             }
         });
     }
@@ -205,98 +243,131 @@ public final class RollbackService {
         return true;
     }
 
-    private boolean applyContainerEvent(World world, ContainerLogEvent event, boolean restore) {
-        Block block = world.getBlockAt(event.x(), event.y(), event.z());
-        Location normalized = ContainerCoords.normalize(block);
-        if (normalized == null || normalized.getWorld() == null) {
-            return false;
-        }
-        Block targetBlock = normalized.getBlock();
+    private boolean applyContainerEventAtBlock(Block targetBlock, ContainerLogEvent event, boolean restore) {
         if (!(targetBlock.getState() instanceof Container container)) {
             return false;
         }
 
-        Inventory inv = container.getInventory();
-        ItemStack stack = ItemSerializer.deserialize(event.itemBytes());
-        if (stack == null) {
+        ItemStack stack;
+        byte[] rawBytes = event.itemBytes();
+        if (rawBytes != null && rawBytes.length > 0) {
+            stack = ItemSerializer.deserialize(rawBytes, "event#" + event.id() + ":" + event.itemMaterial());
+            if (stack == null) {
+                // Skip rather than fabricating a bare item without its enchantments/NBT/meta.
+                return false;
+            }
+            stack.setAmount(event.amount());
+        } else {
             Material mat = Material.matchMaterial(event.itemMaterial());
             if (mat == null || mat.isAir()) {
                 return false;
             }
             stack = new ItemStack(mat, event.amount());
-        } else {
-            stack.setAmount(event.amount());
         }
 
-        // Determine whether this step should ADD or REMOVE items
         boolean originallyAdded = event.action() == ActionType.CONTAINER_ADD;
         boolean shouldAdd = restore ? originallyAdded : !originallyAdded;
 
+        Inventory inv = container.getInventory();
+        ItemStack[] contents = inv.getContents();
         if (shouldAdd) {
-            // Guard against overflow: only add what fits
-            Map<Integer, ItemStack> leftover = inv.addItem(stack);
-            if (!leftover.isEmpty()) {
+            if (!canFitAll(contents, stack, event.amount())) {
                 return false;
             }
+            ItemStack[] cloned = cloneContents(contents);
+            int remaining = event.amount();
+            int maxStack = Math.max(1, stack.getMaxStackSize());
+            // First top up existing similar stacks.
+            for (ItemStack slot : cloned) {
+                if (remaining <= 0) break;
+                if (slot != null && slot.isSimilar(stack) && slot.getAmount() < maxStack) {
+                    int space = maxStack - slot.getAmount();
+                    int put = Math.min(space, remaining);
+                    slot.setAmount(slot.getAmount() + put);
+                    remaining -= put;
+                }
+            }
+            // Then fill empty slots.
+            for (int i = 0; i < cloned.length && remaining > 0; i++) {
+                if (cloned[i] == null || cloned[i].getType().isAir()) {
+                    int put = Math.min(maxStack, remaining);
+                    ItemStack copy = stack.clone();
+                    copy.setAmount(put);
+                    cloned[i] = copy;
+                    remaining -= put;
+                }
+            }
+            if (remaining != 0) {
+                return false;
+            }
+            inv.setContents(cloned);
             return true;
         } else {
-            int toRemove = stack.getAmount();
-            ItemStack[] contents = inv.getContents();
-            int removed = 0;
-            for (int i = 0; i < contents.length && removed < toRemove; i++) {
-                ItemStack slot = contents[i];
-                if (slot == null || slot.getType() != stack.getType()) {
+            if (!hasAtLeastSimilar(contents, stack, event.amount())) {
+                return false;
+            }
+            ItemStack[] cloned = cloneContents(contents);
+            int remaining = event.amount();
+            for (int i = 0; i < cloned.length && remaining > 0; i++) {
+                ItemStack slot = cloned[i];
+                if (slot == null || !slot.isSimilar(stack)) {
                     continue;
                 }
-                int take = Math.min(slot.getAmount(), toRemove - removed);
+                int take = Math.min(slot.getAmount(), remaining);
                 if (take >= slot.getAmount()) {
-                    contents[i] = null;
+                    cloned[i] = null;
                 } else {
                     slot.setAmount(slot.getAmount() - take);
                 }
-                removed += take;
+                remaining -= take;
             }
-            inv.setContents(contents);
-            return removed > 0;
+            if (remaining != 0) {
+                return false;
+            }
+            inv.setContents(cloned);
+            return true;
         }
     }
 
-    private void complete(
-            CommandSender sender,
-            String lockKey,
-            boolean restore,
-            List<Long> blockIds,
-            List<Long> containerIds,
-            int appliedBlocks,
-            int appliedContainers,
-            int skipped,
-            String prefix
-    ) {
-        scheduler.runAsync(() -> {
-            try {
-                if (!blockIds.isEmpty()) {
-                    repository.markBlocksRolledBack(List.copyOf(blockIds), !restore);
-                }
-                if (!containerIds.isEmpty()) {
-                    repository.markContainersRolledBack(List.copyOf(containerIds), !restore);
-                }
-                String verb = restore ? "Restore" : "Rollback";
-                String msg = prefix + "<green>" + verb + " complete:</green> "
-                        + "<white>" + appliedBlocks + "</white> block(s), "
-                        + "<white>" + appliedContainers + "</white> container change(s)"
-                        + (skipped > 0 ? ", <yellow>" + skipped + " skipped</yellow>" : "")
-                        + ".";
-                finishJob(sender, lockKey, msg);
-            } catch (Exception e) {
-                finishJob(sender, lockKey, prefix + "<red>Failed to finalize rolled_back flags: "
-                        + MessageFormatter.escape(e.getMessage()) + "</red>");
+    private static boolean canFitAll(ItemStack[] contents, ItemStack template, int amount) {
+        int remaining = amount;
+        int maxStack = Math.max(1, template.getMaxStackSize());
+        for (ItemStack slot : contents) {
+            if (slot == null || slot.getType().isAir()) {
+                remaining -= maxStack;
+            } else if (slot.isSimilar(template) && slot.getAmount() < maxStack) {
+                remaining -= (maxStack - slot.getAmount());
             }
-        });
+            if (remaining <= 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasAtLeastSimilar(ItemStack[] contents, ItemStack template, int amount) {
+        int found = 0;
+        for (ItemStack slot : contents) {
+            if (slot != null && slot.isSimilar(template)) {
+                found += slot.getAmount();
+                if (found >= amount) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static ItemStack[] cloneContents(ItemStack[] raw) {
+        ItemStack[] copy = new ItemStack[raw.length];
+        for (int i = 0; i < raw.length; i++) {
+            copy[i] = (raw[i] != null && !raw[i].getType().isAir()) ? raw[i].clone() : null;
+        }
+        return copy;
     }
 
     private void finishJob(CommandSender sender, String lockKey, String message) {
-        activeWorlds.remove(lockKey);
-        activeJobCount.decrementAndGet();
+        lockManager.release(lockKey);
         sendFeedback(sender, message);
     }
 
@@ -305,6 +376,57 @@ public final class RollbackService {
             scheduler.runEntity(player, () -> MessageFormatter.sendMini(player, message), null);
         } else {
             scheduler.runGlobal(() -> MessageFormatter.sendMini(sender, message));
+        }
+    }
+
+    private final class JobState {
+        final CommandSender sender;
+        final String lockKey;
+        final boolean restore;
+        final String prefix;
+        final AtomicInteger remainingChunks;
+        final AtomicInteger appliedBlocks = new AtomicInteger(0);
+        final AtomicInteger appliedContainers = new AtomicInteger(0);
+        final AtomicInteger skipped = new AtomicInteger(0);
+        final AtomicInteger failed = new AtomicInteger(0);
+
+        JobState(CommandSender sender, String lockKey, boolean restore, String prefix, int totalChunks) {
+            this.sender = sender;
+            this.lockKey = lockKey;
+            this.restore = restore;
+            this.prefix = prefix;
+            this.remainingChunks = new AtomicInteger(totalChunks);
+        }
+
+        void completeChunk(List<Long> blockIds, List<Long> containerIds) {
+            List<Long> blocksCopy = blockIds.isEmpty() ? List.of() : List.copyOf(blockIds);
+            List<Long> containersCopy = containerIds.isEmpty() ? List.of() : List.copyOf(containerIds);
+            boolean isFinal = remainingChunks.decrementAndGet() == 0;
+
+            scheduler.runAsync(() -> {
+                try {
+                    if (!blocksCopy.isEmpty()) {
+                        repository.markBlocksRolledBack(blocksCopy, !restore);
+                    }
+                    if (!containersCopy.isEmpty()) {
+                        repository.markContainersRolledBack(containersCopy, !restore);
+                    }
+                } catch (Throwable t) {
+                    failed.incrementAndGet();
+                    LOGGER.log(Level.WARNING, "Failed to persist rolled_back flags for completed chunk", t);
+                } finally {
+                    if (isFinal) {
+                        String verb = restore ? "Restore" : "Rollback";
+                        String msg = prefix + "<green>" + verb + " complete:</green> "
+                                + "<white>" + appliedBlocks.get() + "</white> block(s), "
+                                + "<white>" + appliedContainers.get() + "</white> container change(s)"
+                                + (skipped.get() > 0 ? ", <yellow>" + skipped.get() + " skipped</yellow>" : "")
+                                + (failed.get() > 0 ? ", <red>" + failed.get() + " failed</red>" : "")
+                                + ".";
+                        finishJob(sender, lockKey, msg);
+                    }
+                }
+            });
         }
     }
 }

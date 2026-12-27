@@ -9,6 +9,7 @@ import dev.regionlog.rollback.RollbackService;
 import dev.regionlog.scheduler.TaskScheduler;
 import dev.regionlog.scheduler.TaskSchedulerFactory;
 import dev.regionlog.storage.LogRepository;
+import dev.regionlog.storage.PurgeResult;
 import dev.regionlog.storage.SqliteLogRepository;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.event.EventHandler;
@@ -17,12 +18,15 @@ import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * RegionLog entrypoint supporting both Folia and Paper servers.
  */
 public final class RegionLogPlugin extends JavaPlugin {
+    private static final long RETENTION_CHECK_INTERVAL_MS = TimeUnit.HOURS.toMillis(6);
+
     private final AtomicReference<PluginConfig> configRef = new AtomicReference<>();
 
     private TaskScheduler scheduler;
@@ -38,7 +42,7 @@ public final class RegionLogPlugin extends JavaPlugin {
 
         this.scheduler = TaskSchedulerFactory.create(this);
 
-        Path dbPath = getDataFolder().toPath().resolve(cfg.storageFile());
+        Path dbPath = PluginConfig.resolveConfinedPath(getDataFolder().toPath(), cfg.storageFile());
         this.repository = new SqliteLogRepository(
                 dbPath,
                 cfg.busyTimeoutMs(),
@@ -55,7 +59,7 @@ public final class RegionLogPlugin extends JavaPlugin {
 
         var pm = getServer().getPluginManager();
         pm.registerEvents(new BlockEventListener(repository, configRef::get), this);
-        pm.registerEvents(new ContainerEventListener(repository, configRef::get), this);
+        pm.registerEvents(new ContainerEventListener(repository, scheduler, configRef::get), this);
         pm.registerEvents(inspectListener, this);
         pm.registerEvents(new Listener() {
             @EventHandler
@@ -79,6 +83,20 @@ public final class RegionLogPlugin extends JavaPlugin {
         } else {
             getLogger().warning("Command 'regionlog' missing from plugin.yml!");
         }
+
+        // Schedule automatic chunked retention purges when storage.retention-days > 0.
+        scheduler.runAsyncTimer(() -> {
+            PluginConfig current = configRef.get();
+            if (current.retentionDays() <= 0 || scheduler.isShuttingDown()) {
+                return;
+            }
+            long cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(current.retentionDays());
+            PurgeResult result = repository.purgeOlderThan(cutoff, current.purgeBatchSize());
+            if (result.totalDeleted() > 0) {
+                getLogger().info("Retention purge removed " + result.blockRowsDeleted() + " block row(s) and "
+                        + result.containerRowsDeleted() + " container row(s).");
+            }
+        }, TimeUnit.MINUTES.toMillis(5), RETENTION_CHECK_INTERVAL_MS);
 
         getLogger().info("RegionLog enabled in " + scheduler.modeName()
                 + " mode (SQLite WAL: " + dbPath.getFileName() + ").");
