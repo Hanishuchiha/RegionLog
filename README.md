@@ -4,6 +4,12 @@ Lightweight, **MIT-licensed**, zero-config SQLite-WAL block logging and rollback
 
 No Patreon gating, no heavy external database setup required—drop the JAR in `plugins/` and go.
 
+## Download
+
+- **Official JAR (CurseForge):** [RegionLog on CurseForge](https://www.curseforge.com/minecraft/bukkit-plugins/regionlog) *(currently pending initial CurseForge approval)*
+
+No prebuilt JARs are attached to GitHub Releases so downloads stay in one place. You can also build from source anytime (see [Build](#build) below).
+
 ## Features (v1.0.0)
 
 - **Zero-config SQLite-WAL storage** with `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`, `cache_size=-16384`, `temp_store=MEMORY`, `mmap_size=64MB`, `query_only=ON` reader connections, direct `org.sqlite.JDBC` instantiation, composite radius/rollback indexes, normalized `actors` / `worlds` / `materials` tables with commit-staged caches, and strictly parameterized SQL.
