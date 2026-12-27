@@ -40,7 +40,7 @@ public final class MessageFormatter {
         String rbTag = event.rolledBack() ? " <dark_gray>[RB]</dark_gray>" : "";
 
         String safeWorldCmd = escapeCommandArg(event.worldName());
-        String hoverWorld = escape(event.worldName());
+        String hoverWorld = escapeCommandArg(escape(event.worldName()));
         String coords = "<click:run_command:'/rl tp " + safeWorldCmd + " "
                 + event.x() + " " + event.y() + " " + event.z() + "'>"
                 + "<hover:show_text:'<gray>Click to teleport to <white>" + hoverWorld
