@@ -2,6 +2,11 @@
 
 All notable changes to RegionLog are documented in this file.
 
+## [1.0.0] - 2026-12-27
+
+### Released
+- Promoted to `1.0.0` following full automated JUnit verification (34/34), live Folia 26.3-31 and Paper 26.3-278 server testing, and live in-game player QA (`/rl status`, `/rl inspect`, `/rl near`, `/rl lookup` + pagination + clickable `/rl tp`, `/rl rollback`, `/rl restore`, `/rl undo`, user/material filters, safety guards, `/rl reload`, and `/rl purge`).
+
 ## [0.1.1] - 2026-12-27
 
 ### Added

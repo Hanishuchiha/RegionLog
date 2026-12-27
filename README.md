@@ -4,7 +4,7 @@ Lightweight, **MIT-licensed**, zero-config SQLite-WAL block logging and rollback
 
 No Patreon gating, no heavy external database setup required—drop the JAR in `plugins/` and go.
 
-## Features (v0.1.1)
+## Features (v1.0.0)
 
 - **Zero-config SQLite-WAL storage** with `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`, `cache_size=-16384`, `temp_store=MEMORY`, `mmap_size=64MB`, `query_only=ON` reader connections, direct `org.sqlite.JDBC` instantiation, composite radius/rollback indexes, normalized `actors` / `worlds` / `materials` tables with commit-staged caches, and strictly parameterized SQL.
 - **Non-blocking async pipeline** with a single dedicated writer thread, bounded intake queue (with drop counter), prepared-statement batching, separate bounded read executor, per-batch purge locking, automatic retention purges, and FIFO-coordinated graceful shutdown drain.
@@ -45,7 +45,7 @@ Requires **Java 25** and **Gradle 9.2.1** (no wrapper jar is committed).
 gradle build
 ```
 
-The self-contained plugin JAR is written to `build/libs/RegionLog-0.1.1.jar` (~4.5 MB, 100% offline).
+The self-contained plugin JAR is written to `build/libs/RegionLog-1.0.0.jar` (~4.5 MB, 100% offline).
 SQLite JDBC (`org.xerial:sqlite-jdbc:3.55.0.0`) is embedded **unrelocated** so JNI native library loading continues to work across Linux (`x86_64`, `aarch64`), Linux-Musl/Alpine (`x86_64`, `aarch64`), Windows (`x86_64`), and macOS (`x86_64`, `aarch64`). Rare legacy/embedded native binaries are excluded to trim ~62% of the JAR size.
 
 > **Java 25 note:** `org.sqlite.SQLiteJDBCLoader` triggers a restricted-native-access warning unless `--enable-native-access=ALL-UNNAMED` is passed to the JVM.
