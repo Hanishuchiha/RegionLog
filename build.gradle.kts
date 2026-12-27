@@ -73,6 +73,7 @@ val pluginJar by tasks.registering(Jar::class) {
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 
     from(sourceSets.main.get().output)
+    from(rootProject.file("LICENSE"))
     from({
         embed.map { if (it.isDirectory) it else zipTree(it) }
     }) {
