@@ -55,4 +55,20 @@ class ContainerDeltaHelperTest {
         assertTrue(ContainerDeltaHelper.hasAtLeast(slots, "DIAMOND", 3));
         assertFalse(ContainerDeltaHelper.hasAtLeast(slots, "DIAMOND", 4));
     }
+
+    @Test
+    void coalescesSameTickSequencesCorrectly() {
+        // Same-tick 0 -> 10 -> 15 produces a single +15 delta
+        List<SlotStack<String>> startEmpty = List.of();
+        List<SlotStack<String>> endFifteen = List.of(new SlotStack<>("IRON_INGOT", 15, 64));
+        assertEquals(
+                List.of(new Delta<>("IRON_INGOT", 15)),
+                ContainerDeltaHelper.diff(startEmpty, endFifteen)
+        );
+
+        // Same-tick 64 -> 0 -> 64 round trip produces zero deltas
+        List<SlotStack<String>> fullBefore = List.of(new SlotStack<>("COBBLESTONE", 64, 64));
+        List<SlotStack<String>> fullAfter = List.of(new SlotStack<>("COBBLESTONE", 64, 64));
+        assertTrue(ContainerDeltaHelper.diff(fullBefore, fullAfter).isEmpty());
+    }
 }

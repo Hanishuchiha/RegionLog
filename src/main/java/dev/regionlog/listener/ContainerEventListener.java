@@ -31,12 +31,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
  * Captures exact container item transactions (chests, double chests, barrels, shulkers, hoppers)
- * using cloned before/after inventory snapshots so right-clicks, stack merges, shift-clicks,
- * hotbar swaps, collect-to-cursor, drops, and drags all record exact quantity deltas.
+ * using coalesced before/after inventory snapshots keyed by canonical container coordinate.
+ * Multiple same-tick interactions on the same container share a single baseline snapshot and
+ * emit one net delta (omitting zero-delta round trips like 64-&gt;0-&gt;64).
  */
 public final class ContainerEventListener implements Listener {
     private static final Set<InventoryType> TRACKED_TYPES = EnumSet.of(
@@ -54,6 +56,7 @@ public final class ContainerEventListener implements Listener {
     private final TaskScheduler scheduler;
     private final Supplier<PluginConfig> configSupplier;
     private final Map<String, Long> hopperThrottleMap = new ConcurrentHashMap<>();
+    private final Map<ContainerKey, PendingSnapshot> pendingSnapshots = new ConcurrentHashMap<>();
 
     public ContainerEventListener(
             LogRepository repository,
@@ -117,20 +120,34 @@ public final class ContainerEventListener implements Listener {
         int bx = loc.getBlockX();
         int by = loc.getBlockY();
         int bz = loc.getBlockZ();
+        ContainerKey key = new ContainerKey(worldName, bx, by, bz);
+
+        // Coalesce multiple same-tick clicks: capture baseline snapshot ONLY if none is pending.
+        // Actor is kept as the first interacting player in that tick window (documented baseline).
+        AtomicBoolean created = new AtomicBoolean(false);
+        PendingSnapshot pending = pendingSnapshots.computeIfAbsent(key, k -> {
+            created.set(true);
+            String containerMat = loc.getBlock().getType().name();
+            if (containerMat.equals(Material.AIR.name())) {
+                containerMat = top.getType().name();
+            }
+            return new PendingSnapshot(actorName, actorUuid, containerMat, cloneContents(top.getContents()));
+        });
+        if (!created.get()) {
+            return;
+        }
+
         int chunkX = bx >> 4;
         int chunkZ = bz >> 4;
-        String containerMat = loc.getBlock().getType().name();
-        if (containerMat.equals(Material.AIR.name())) {
-            containerMat = top.getType().name();
-        }
-        final String resolvedContainerMat = containerMat;
-
-        ItemStack[] beforeRaw = cloneContents(top.getContents());
-
         scheduler.runRegionLater(world, chunkX, chunkZ, () -> {
+            // Remove entry BEFORE reading afterRaw so any concurrent new tick click starts a fresh baseline.
+            PendingSnapshot snap = pendingSnapshots.remove(key);
+            if (snap == null) {
+                snap = pending;
+            }
             ItemStack[] afterRaw = cloneContents(top.getContents());
             Map<SerializedItemKey, ItemStack> prototypes = new HashMap<>();
-            List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> beforeList = toSlotStacks(beforeRaw, prototypes);
+            List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> beforeList = toSlotStacks(snap.beforeRaw(), prototypes);
             List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> afterList = toSlotStacks(afterRaw, prototypes);
 
             List<ContainerDeltaHelper.Delta<SerializedItemKey>> deltas = ContainerDeltaHelper.diff(beforeList, afterList);
@@ -139,16 +156,13 @@ public final class ContainerEventListener implements Listener {
             }
             long now = System.currentTimeMillis();
             for (ContainerDeltaHelper.Delta<SerializedItemKey> delta : deltas) {
-                ItemStack proto = prototypes.get(delta.key());
-                if (proto == null || proto.getType().isAir()) {
-                    continue;
-                }
+                SerializedItemKey itemKey = delta.key();
                 ActionType action = delta.isAdd() ? ActionType.CONTAINER_ADD : ActionType.CONTAINER_REMOVE;
                 int qty = Math.abs(delta.change());
-                byte[] bytes = ItemSerializer.serialize(proto);
+                // Reuse already-serialized bytes captured during snapshot keying.
                 repository.enqueue(ContainerLogEvent.create(
-                        now, actorName, actorUuid, worldName, bx, by, bz,
-                        action, resolvedContainerMat, proto.getType().name(), qty, bytes
+                        now, snap.actorName(), snap.actorUuid(), worldName, bx, by, bz,
+                        action, snap.containerMaterial(), itemKey.material().name(), qty, itemKey.bytes()
                 ));
             }
         }, 1L);
@@ -196,7 +210,6 @@ public final class ContainerEventListener implements Listener {
             return false;
         }
         if (hopperThrottleMap.size() > MAX_THROTTLE_ENTRIES) {
-            // Expire only stale entries instead of clearing active throttle windows.
             hopperThrottleMap.entrySet().removeIf(entry -> (now - entry.getValue()) >= throttleMs);
         }
         hopperThrottleMap.put(key, now);
@@ -265,6 +278,17 @@ public final class ContainerEventListener implements Listener {
 
     private static boolean hasItem(ItemStack stack) {
         return stack != null && !stack.getType().isAir() && stack.getAmount() > 0;
+    }
+
+    public record ContainerKey(String worldName, int x, int y, int z) {
+    }
+
+    private record PendingSnapshot(
+            String actorName,
+            String actorUuid,
+            String containerMaterial,
+            ItemStack[] beforeRaw
+    ) {
     }
 
     private record SerializedItemKey(Material material, byte[] bytes) {

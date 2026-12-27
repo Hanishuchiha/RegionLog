@@ -23,7 +23,6 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -100,6 +99,7 @@ public final class RollbackService {
                         continue;
                     }
 
+                    ChunkCompletionTracker tracker = new ChunkCompletionTracker(state::completeChunk);
                     dispatchChunkEvents(
                             world,
                             batch.chunk().chunkX(),
@@ -108,8 +108,7 @@ public final class RollbackService {
                             0,
                             blocksPerTick,
                             state,
-                            new ArrayList<>(),
-                            new ArrayList<>()
+                            tracker
                     );
                 }
             } catch (Throwable t) {
@@ -128,96 +127,114 @@ public final class RollbackService {
             int offset,
             int cap,
             JobState state,
-            List<Long> chunkBlockIds,
-            List<Long> chunkContainerIds
+            ChunkCompletionTracker tracker
     ) {
         if (scheduler.isShuttingDown()) {
             state.skipped.addAndGet(events.size() - offset);
-            state.completeChunk(chunkBlockIds, chunkContainerIds);
+            tracker.finishTask();
             return;
         }
 
-        scheduler.runRegion(world, chunkX, chunkZ, () -> {
-            int end = Math.min(offset + cap, events.size());
-            boolean failedSlice = false;
-            int pendingCrossRegion = 0;
-            AtomicInteger crossRegionRemaining = new AtomicInteger(0);
-            try {
-                for (int i = offset; i < end; i++) {
-                    LogEvent event = events.get(i);
-                    if (event instanceof BlockLogEvent be) {
-                        if (applyBlockEvent(world, be, state.restore)) {
-                            state.appliedBlocks.incrementAndGet();
-                            chunkBlockIds.add(be.id());
-                        } else {
-                            state.skipped.incrementAndGet();
-                        }
-                    } else if (event instanceof ContainerLogEvent ce) {
-                        Block block = world.getBlockAt(ce.x(), ce.y(), ce.z());
-                        Location normalized = ContainerCoords.normalize(block);
-                        if (normalized == null || normalized.getWorld() == null) {
-                            state.skipped.incrementAndGet();
-                            continue;
-                        }
-                        int normChunkX = normalized.getBlockX() >> 4;
-                        int normChunkZ = normalized.getBlockZ() >> 4;
+        try {
+            scheduler.runRegion(world, chunkX, chunkZ, () -> {
+                int end = Math.min(offset + cap, events.size());
+                boolean failedSlice = false;
+                try {
+                    for (int i = offset; i < end; i++) {
+                        LogEvent event = events.get(i);
+                        if (event instanceof BlockLogEvent be) {
+                            if (applyBlockEvent(world, be, state.restore)) {
+                                state.appliedBlocks.incrementAndGet();
+                                tracker.addBlockId(be.id());
+                            } else {
+                                state.skipped.incrementAndGet();
+                            }
+                        } else if (event instanceof ContainerLogEvent ce) {
+                            Block block = world.getBlockAt(ce.x(), ce.y(), ce.z());
+                            Location normalized = ContainerCoords.normalize(block);
+                            if (normalized == null || normalized.getWorld() == null) {
+                                state.skipped.incrementAndGet();
+                                continue;
+                            }
+                            int normChunkX = normalized.getBlockX() >> 4;
+                            int normChunkZ = normalized.getBlockZ() >> 4;
 
-                        if (normChunkX != chunkX || normChunkZ != chunkZ) {
-                            // Double chest spans into an adjacent region chunk: re-dispatch to owning region.
-                            pendingCrossRegion++;
-                            crossRegionRemaining.incrementAndGet();
-                            final int nx = normalized.getBlockX();
-                            final int ny = normalized.getBlockY();
-                            final int nz = normalized.getBlockZ();
-                            final World nw = normalized.getWorld();
-                            scheduler.runRegion(nw, normChunkX, normChunkZ, () -> {
-                                try {
-                                    Block targetBlock = nw.getBlockAt(nx, ny, nz);
-                                    if (applyContainerEventAtBlock(targetBlock, ce, state.restore)) {
-                                        state.appliedContainers.incrementAndGet();
-                                        synchronized (chunkContainerIds) {
-                                            chunkContainerIds.add(ce.id());
-                                        }
-                                    } else {
-                                        state.skipped.incrementAndGet();
-                                    }
-                                } catch (Throwable t) {
-                                    LOGGER.log(Level.WARNING, "Cross-region container rollback failed for event " + ce.id(), t);
-                                    state.failed.incrementAndGet();
-                                } finally {
-                                    if (crossRegionRemaining.decrementAndGet() == 0 && end >= events.size()) {
-                                        state.completeChunk(chunkBlockIds, chunkContainerIds);
-                                    }
+                            if (normChunkX != chunkX || normChunkZ != chunkZ) {
+                                // Double chest spans into an adjacent region chunk: register before dispatch.
+                                if (scheduler.isShuttingDown()) {
+                                    state.skipped.incrementAndGet();
+                                    continue;
                                 }
-                            });
-                        } else if (applyContainerEventAtBlock(normalized.getBlock(), ce, state.restore)) {
-                            state.appliedContainers.incrementAndGet();
-                            chunkContainerIds.add(ce.id());
-                        } else {
-                            state.skipped.incrementAndGet();
+                                tracker.registerTask();
+                                final int nx = normalized.getBlockX();
+                                final int ny = normalized.getBlockY();
+                                final int nz = normalized.getBlockZ();
+                                final World nw = normalized.getWorld();
+                                try {
+                                    scheduler.runRegion(nw, normChunkX, normChunkZ, () -> {
+                                        try {
+                                            Block targetBlock = nw.getBlockAt(nx, ny, nz);
+                                            if (applyContainerEventAtBlock(targetBlock, ce, state.restore)) {
+                                                state.appliedContainers.incrementAndGet();
+                                                tracker.addContainerId(ce.id());
+                                            } else {
+                                                state.skipped.incrementAndGet();
+                                            }
+                                        } catch (Throwable t) {
+                                            LOGGER.log(Level.WARNING, "Cross-region container rollback failed for event " + ce.id(), t);
+                                            state.failed.incrementAndGet();
+                                        } finally {
+                                            tracker.finishTask();
+                                        }
+                                    });
+                                } catch (Throwable scheduleEx) {
+                                    LOGGER.log(Level.WARNING, "Failed to schedule cross-region container task for event " + ce.id(), scheduleEx);
+                                    state.failed.incrementAndGet();
+                                    tracker.finishTask();
+                                }
+                            } else if (applyContainerEventAtBlock(normalized.getBlock(), ce, state.restore)) {
+                                state.appliedContainers.incrementAndGet();
+                                tracker.addContainerId(ce.id());
+                            } else {
+                                state.skipped.incrementAndGet();
+                            }
                         }
                     }
-                }
-            } catch (Throwable t) {
-                failedSlice = true;
-                state.failed.incrementAndGet();
-                LOGGER.log(Level.WARNING, "Exception while applying region slice in " + world.getName()
-                        + " [" + chunkX + "," + chunkZ + "]", t);
-            } finally {
-                if (!failedSlice && end < events.size() && !scheduler.isShuttingDown()) {
-                    // Schedule next slice directly on the owning region (no bounce through GlobalRegionScheduler).
-                    scheduler.runRegionLater(world, chunkX, chunkZ, () -> dispatchChunkEvents(
-                            world, chunkX, chunkZ, events, end, cap,
-                            state, chunkBlockIds, chunkContainerIds
-                    ), 1L);
-                } else if (pendingCrossRegion == 0 || crossRegionRemaining.get() == 0) {
-                    if (end < events.size()) {
-                        state.skipped.addAndGet(events.size() - end);
+                } catch (Throwable t) {
+                    failedSlice = true;
+                    state.failed.incrementAndGet();
+                    LOGGER.log(Level.WARNING, "Exception while applying region slice in " + world.getName()
+                            + " [" + chunkX + "," + chunkZ + "]", t);
+                } finally {
+                    try {
+                        if (!failedSlice && end < events.size() && !scheduler.isShuttingDown()) {
+                            // Register next slice BEFORE scheduling so inFlight never hits 0 prematurely.
+                            tracker.registerTask();
+                            try {
+                                scheduler.runRegionLater(world, chunkX, chunkZ, () -> dispatchChunkEvents(
+                                        world, chunkX, chunkZ, events, end, cap, state, tracker
+                                ), 1L);
+                            } catch (Throwable scheduleEx) {
+                                LOGGER.log(Level.WARNING, "Failed to schedule next slice in " + world.getName()
+                                        + " [" + chunkX + "," + chunkZ + "]", scheduleEx);
+                                state.skipped.addAndGet(events.size() - end);
+                                tracker.finishTask();
+                            }
+                        } else if (end < events.size()) {
+                            state.skipped.addAndGet(events.size() - end);
+                        }
+                    } finally {
+                        // Always release this slice's refcount so the chunk completes strictly once.
+                        tracker.finishTask();
                     }
-                    state.completeChunk(chunkBlockIds, chunkContainerIds);
                 }
-            }
-        });
+            });
+        } catch (Throwable scheduleEx) {
+            LOGGER.log(Level.WARNING, "Failed to dispatch chunk slice in " + world.getName()
+                    + " [" + chunkX + "," + chunkZ + "]", scheduleEx);
+            state.skipped.addAndGet(events.size() - offset);
+            tracker.finishTask();
+        }
     }
 
     private boolean applyBlockEvent(World world, BlockLogEvent event, boolean restore) {

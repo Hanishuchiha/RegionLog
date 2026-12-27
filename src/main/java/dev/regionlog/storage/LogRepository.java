@@ -24,9 +24,10 @@ public interface LogRepository {
     boolean enqueue(LogEvent event);
 
     /**
-     * Blocks until currently queued events are flushed (best effort for shutdown/tests).
+     * Blocks until currently queued events and any in-flight writer batch have been flushed
+     * (best effort for shutdown/tests).
      *
-     * @return number of events flushed
+     * @return number of events committed during the flush
      */
     int flushNow();
 

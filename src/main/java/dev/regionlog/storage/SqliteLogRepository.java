@@ -60,7 +60,8 @@ public final class SqliteLogRepository implements LogRepository {
     private final AtomicLong droppedEvents = new AtomicLong(0L);
     private final Object writerLock = new Object();
     private final Object flushMonitor = new Object();
-    private final AtomicLong committedBatches = new AtomicLong(0L);
+    private final AtomicBoolean batchInFlight = new AtomicBoolean(false);
+    private final AtomicLong committedEvents = new AtomicLong(0L);
 
     private final Map<String, Integer> actorCache = new ConcurrentHashMap<>();
     private final Map<String, Integer> worldCache = new ConcurrentHashMap<>();
@@ -289,8 +290,13 @@ public final class SqliteLogRepository implements LogRepository {
                     queue.drainTo(batch, batchSize - 1);
                 }
                 if (!batch.isEmpty()) {
-                    writeBatch(batch);
-                    batch.clear();
+                    batchInFlight.set(true);
+                    try {
+                        writeBatch(batch);
+                        batch.clear();
+                    } finally {
+                        batchInFlight.set(false);
+                    }
                 }
                 notifyFlushWaiters();
             } catch (InterruptedException ignored) {
@@ -298,8 +304,13 @@ public final class SqliteLogRepository implements LogRepository {
                     while (!queue.isEmpty()) {
                         queue.drainTo(batch, batchSize);
                         if (!batch.isEmpty()) {
-                            writeBatch(batch);
-                            batch.clear();
+                            batchInFlight.set(true);
+                            try {
+                                writeBatch(batch);
+                                batch.clear();
+                            } finally {
+                                batchInFlight.set(false);
+                            }
                         }
                     }
                     notifyFlushWaiters();
@@ -324,13 +335,15 @@ public final class SqliteLogRepository implements LogRepository {
 
     @Override
     public int flushNow() {
-        // Coordinate with writerThread so FIFO ordering is preserved.
+        // Coordinate with writerThread so FIFO ordering is preserved and wait for any in-flight commit.
         if (writerThread != null && writerThread.isAlive() && Thread.currentThread() != writerThread) {
-            long startCommitted = committedBatches.get();
+            long startCommitted = committedEvents.get();
             writerThread.interrupt();
             long deadline = System.currentTimeMillis() + Math.max(500L, busyTimeoutMs);
             synchronized (flushMonitor) {
-                while (!queue.isEmpty() && writerThread.isAlive() && System.currentTimeMillis() < deadline) {
+                while ((!queue.isEmpty() || batchInFlight.get())
+                        && writerThread.isAlive()
+                        && System.currentTimeMillis() < deadline) {
                     try {
                         flushMonitor.wait(25L);
                     } catch (InterruptedException e) {
@@ -339,7 +352,7 @@ public final class SqliteLogRepository implements LogRepository {
                     }
                 }
             }
-            return (int) Math.max(0L, committedBatches.get() - startCommitted);
+            return (int) Math.max(0L, committedEvents.get() - startCommitted);
         }
         // Fallback when writer thread has already exited (e.g. final shutdown drain).
         return drainDirect();
@@ -457,7 +470,7 @@ public final class SqliteLogRepository implements LogRepository {
                 actorCache.putAll(stagedActors);
                 worldCache.putAll(stagedWorlds);
                 materialCache.putAll(stagedMaterials);
-                committedBatches.incrementAndGet();
+                committedEvents.addAndGet(batch.size());
             } catch (Exception e) {
                 try {
                     writerConnection.rollback();
