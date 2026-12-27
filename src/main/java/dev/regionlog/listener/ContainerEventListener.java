@@ -26,7 +26,6 @@ import org.bukkit.inventory.ItemStack;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumSet;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -146,9 +145,8 @@ public final class ContainerEventListener implements Listener {
                 snap = pending;
             }
             ItemStack[] afterRaw = cloneContents(top.getContents());
-            Map<SerializedItemKey, ItemStack> prototypes = new HashMap<>();
-            List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> beforeList = toSlotStacks(snap.beforeRaw(), prototypes);
-            List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> afterList = toSlotStacks(afterRaw, prototypes);
+            List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> beforeList = toSlotStacks(snap.beforeRaw());
+            List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> afterList = toSlotStacks(afterRaw);
 
             List<ContainerDeltaHelper.Delta<SerializedItemKey>> deltas = ContainerDeltaHelper.diff(beforeList, afterList);
             if (deltas.isEmpty()) {
@@ -256,10 +254,7 @@ public final class ContainerEventListener implements Listener {
         return copy;
     }
 
-    private static List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> toSlotStacks(
-            ItemStack[] contents,
-            Map<SerializedItemKey, ItemStack> prototypes
-    ) {
+    private static List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> toSlotStacks(ItemStack[] contents) {
         List<ContainerDeltaHelper.SlotStack<SerializedItemKey>> list = new ArrayList<>(contents.length);
         for (ItemStack stack : contents) {
             if (!hasItem(stack)) {
@@ -270,7 +265,6 @@ public final class ContainerEventListener implements Listener {
             single.setAmount(1);
             byte[] serialized = ItemSerializer.serialize(single);
             SerializedItemKey key = new SerializedItemKey(stack.getType(), serialized);
-            prototypes.putIfAbsent(key, single);
             list.add(new ContainerDeltaHelper.SlotStack<>(key, stack.getAmount(), Math.max(1, stack.getMaxStackSize())));
         }
         return list;

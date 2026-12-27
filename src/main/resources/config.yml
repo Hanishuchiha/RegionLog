@@ -31,7 +31,9 @@ tracking:
   hopper: true
   enderman: true
   # Minimum milliseconds between repeated identical hopper-move logs on the same container coordinate.
-  hopper-throttle-ms: 500
+  # 0 logs every hopper transfer accurately. On mega-servers, set e.g. 250-500 to throttle duplicates
+  # (note: values > 400ms exceed vanilla's 8-tick hopper transfer interval).
+  hopper-throttle-ms: 0
 
 messages:
   prefix: "<gray>[<aqua>RegionLog</aqua>]</gray> "

@@ -62,7 +62,7 @@ public record PluginConfig(
                 cfg.getBoolean("tracking.container", true),
                 cfg.getBoolean("tracking.hopper", true),
                 cfg.getBoolean("tracking.enderman", true),
-                clampLong(cfg.getLong("tracking.hopper-throttle-ms", 500L), 0L, 60_000L),
+                clampLong(cfg.getLong("tracking.hopper-throttle-ms", 0L), 0L, 60_000L),
                 cfg.getString("messages.prefix", "<gray>[<aqua>RegionLog</aqua>]</gray> ")
         );
     }
