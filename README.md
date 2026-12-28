@@ -6,8 +6,8 @@ No Patreon gating, no heavy external database setup required—drop the JAR in `
 
 ## Download
 
+- **CurseForge:** [RegionLog on CurseForge](https://www.curseforge.com/minecraft/bukkit-plugins/regionlog)
 - **Modrinth:** [RegionLog on Modrinth](https://modrinth.com/plugin/regionlog) *(currently pending initial approval)*
-- **CurseForge:** [RegionLog on CurseForge](https://www.curseforge.com/minecraft/bukkit-plugins/regionlog) *(currently pending initial approval)*
 
 No prebuilt JARs are attached to GitHub Releases so downloads stay in one place. You can also build from source anytime (see [Build](#build) below).
 
