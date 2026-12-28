@@ -6,7 +6,8 @@ No Patreon gating, no heavy external database setup required—drop the JAR in `
 
 ## Download
 
-- **Official JAR (CurseForge):** [RegionLog on CurseForge](https://www.curseforge.com/minecraft/bukkit-plugins/regionlog) *(currently pending initial CurseForge approval)*
+- **Modrinth:** [RegionLog on Modrinth](https://modrinth.com/plugin/regionlog) *(currently pending initial approval)*
+- **CurseForge:** [RegionLog on CurseForge](https://www.curseforge.com/minecraft/bukkit-plugins/regionlog) *(currently pending initial approval)*
 
 No prebuilt JARs are attached to GitHub Releases so downloads stay in one place. You can also build from source anytime (see [Build](#build) below).
 
@@ -55,6 +56,10 @@ The self-contained plugin JAR is written to `build/libs/RegionLog-1.0.0.jar` (~4
 SQLite JDBC (`org.xerial:sqlite-jdbc:3.55.0.0`) is embedded **unrelocated** so JNI native library loading continues to work across Linux (`x86_64`, `aarch64`), Linux-Musl/Alpine (`x86_64`, `aarch64`), Windows (`x86_64`), and macOS (`x86_64`, `aarch64`). Rare legacy/embedded native binaries are excluded to trim ~62% of the JAR size.
 
 > **Java 25 note:** `org.sqlite.SQLiteJDBCLoader` triggers a restricted-native-access warning unless `--enable-native-access=ALL-UNNAMED` is passed to the JVM.
+
+## Related Tool
+
+- **[PulseCore](https://builtbybit.com/resources/pulsecore-server-monitoring-dashboard.140171/)** — Optional companion web monitoring & moderation dashboard plugin for Paper/Purpur (`1.21+`, Java 21) with live TPS/MSPT graphs, `/pulse login`, and audit logs. Zero external hosting required (`$6.99` on BuiltByBit).
 
 ## License
 
